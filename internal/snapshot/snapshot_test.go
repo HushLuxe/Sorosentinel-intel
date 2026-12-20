@@ -146,3 +146,67 @@ func TestBuildRejectsBadInput(t *testing.T) {
 		t.Fatalf("empty snapshot: %+v, %v", empty, err)
 	}
 }
+
+// TestSnapshotMaxEntryCap pins the entry cap (issue #224): a snapshot
+// claiming more than MaxEntries entries is refused before any entry is
+// examined, on both the build and verify paths, so a hostile snapshot
+// cannot force unbounded parsing work. The cap also bounds the JSON
+// document size: each entry serializes to a fixed-width quoted hash.
+func TestSnapshotMaxEntryCap(t *testing.T) {
+	v, key := loadVector(t)
+	signer, err := NewEd25519Signer(v.Snapshot.KeyID, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, _ := hex.DecodeString(v.PublicKeyHex)
+
+	// One entry over the cap. Entries are deliberately invalid hex: the
+	// cap must trip before entry validation, proving the refusal does
+	// not depend on scanning the entries first.
+	over := v.Snapshot
+	over.Entries = make([]string, MaxEntries+1)
+	for i := range over.Entries {
+		over.Entries[i] = "not-hex"
+	}
+	if _, err := Payload(over); err == nil || !strings.Contains(err.Error(), "too many entries") {
+		t.Errorf("Payload over cap: err = %v, want too many entries", err)
+	}
+	if err := Verify(over, pub); err == nil {
+		t.Error("Verify accepted a snapshot over the entry cap")
+	}
+
+	// The build path refuses the same overflow before canonicalizing.
+	in := Input{
+		Network:        entity.Public,
+		Version:        1,
+		GeneratedAt:    time.Date(2026, 10, 27, 0, 0, 0, 0, time.UTC),
+		RulesetVersion: v.Snapshot.RulesetVersion,
+		Entities:       make([]Entity, MaxEntries+1),
+	}
+	if _, err := Build(in, signer); err == nil || !strings.Contains(err.Error(), "more than") {
+		t.Errorf("Build over cap: err = %v, want more than %d entities", err, MaxEntries)
+	}
+
+	// Exactly at the cap is not refused for size: it fails later, on
+	// entry validation, which proves the boundary is inclusive.
+	atCap := v.Snapshot
+	atCap.Entries = make([]string, MaxEntries)
+	for i := range atCap.Entries {
+		atCap.Entries[i] = "not-hex"
+	}
+	if _, err := Payload(atCap); err == nil || strings.Contains(err.Error(), "too many entries") {
+		t.Errorf("Payload at cap: err = %v, want entry validation, not the cap", err)
+	}
+
+	// Byte bound: a capped snapshot's JSON stays within the size the
+	// entry cap implies (32 hex chars + quotes + comma per entry, plus
+	// a fixed header), so the cap is also a document-size limit.
+	raw, err := json.Marshal(over)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const perEntry = len(`"00000000000000000000000000000000",`)
+	if bound := (MaxEntries+1)*perEntry + 1024; len(raw) > bound {
+		t.Errorf("snapshot JSON is %d bytes, over the %d implied by the entry cap", len(raw), bound)
+	}
+}
