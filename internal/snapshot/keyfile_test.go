@@ -6,7 +6,9 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -51,6 +53,39 @@ func TestLoadEd25519KeyFile(t *testing.T) {
 	snap, err := Build(Input{Network: "testnet", Version: 1, GeneratedAt: time.Date(2026, 10, 27, 0, 0, 0, 0, time.UTC), RulesetVersion: "2026.10.1"}, s)
 	if err != nil || Verify(snap, pub) != nil {
 		t.Fatalf("signer from file does not verify: %v", err)
+	}
+}
+
+func TestKeyfilePermissionChecks(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := pemKey(t, priv)
+	s, err := LoadEd25519KeyFile(writeKey(t, body, 0o600), "test-only-key")
+	if err != nil {
+		t.Fatalf("0600 key file rejected: %v", err)
+	}
+	if !s.PublicKey().Equal(pub) {
+		t.Fatal("0600 key file loaded a different key")
+	}
+	for _, mode := range []os.FileMode{0o644, 0o640} {
+		t.Run(fmt.Sprintf("%04o", mode), func(t *testing.T) {
+			s, err := LoadEd25519KeyFile(writeKey(t, body, mode), "test-only-key")
+			if err == nil {
+				t.Fatalf("key file with mode %04o loaded", mode)
+			}
+			if s != nil {
+				t.Fatalf("key file with mode %04o returned a signer", mode)
+			}
+			if !strings.Contains(err.Error(), "chmod 600") {
+				t.Fatalf("error for mode %04o is not a permission error: %v", mode, err)
+			}
+			if strings.Contains(err.Error(), "BEGIN") || strings.Contains(err.Error(), "PRIVATE KEY") ||
+				strings.Contains(err.Error(), hex.EncodeToString(priv)) || strings.Contains(err.Error(), hex.EncodeToString(priv.Seed())) {
+				t.Fatalf("error for mode %04o leaks private key material: %v", mode, err)
+			}
+		})
 	}
 }
 

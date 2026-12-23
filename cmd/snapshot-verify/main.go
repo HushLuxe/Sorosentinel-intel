@@ -19,6 +19,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/snapshot"
 )
@@ -37,14 +38,17 @@ func run(args []string, stdout, stderr io.Writer) int {
 	path := fs.String("file", "", "signed snapshot JSON file to verify (required)")
 	pubHex := fs.String("public-key", "", "pinned Ed25519 public key, 32 bytes as 64 hex characters (required)")
 	wantKeyID := fs.String("key-id", "", "when set, also require this exact key_id")
+	wantNetwork := fs.String("network", "", "when set, also require this exact network")
+	maxAge := fs.Int64("max-age", 0, "when > 0, reject snapshots whose generated_at is older than this many seconds")
+	minVersion := fs.Uint64("min-version", 0, "reject snapshots with version <= this value")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if *path == "" || *pubHex == "" {
-		fmt.Fprintln(stderr, "usage: snapshot-verify -file <snapshot.json> -public-key <64 hex> [-key-id <id>]")
+	if *path == "" || *pubHex == "" || *maxAge < 0 {
+		fmt.Fprintln(stderr, "usage: snapshot-verify -file <snapshot.json> -public-key <64 hex> [-key-id <id>] [-network <network>] [-max-age <seconds>] [-min-version <n>]")
 		return 2
 	}
-	s, err := verifyFile(*path, *pubHex, *wantKeyID)
+	s, err := verifyFile(*path, *pubHex, *wantKeyID, *wantNetwork, *maxAge, *minVersion)
 	if err != nil {
 		fmt.Fprintf(stderr, "snapshot-verify: %v\n", err)
 		return 1
@@ -53,7 +57,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func verifyFile(path, pubHex, wantKeyID string) (snapshot.Snapshot, error) {
+func verifyFile(path, pubHex, wantKeyID, wantNetwork string, maxAge int64, minVersion uint64) (snapshot.Snapshot, error) {
 	var s snapshot.Snapshot
 	info, err := os.Stat(path)
 	if err != nil {
@@ -71,13 +75,28 @@ func verifyFile(path, pubHex, wantKeyID string) (snapshot.Snapshot, error) {
 		return s, err
 	}
 	if err := json.Unmarshal(raw, &s); err != nil {
-		return s, fmt.Errorf("not a snapshot: %w", err)
+		return s, fmt.Errorf("malformed snapshot JSON: %w", err)
 	}
 	if err := snapshot.Verify(s, ed25519.PublicKey(pub)); err != nil {
 		return s, err
 	}
 	if wantKeyID != "" && s.KeyID != wantKeyID {
 		return s, fmt.Errorf("key_id is %q, expected %q", s.KeyID, wantKeyID)
+	}
+	if wantNetwork != "" && s.Network != wantNetwork {
+		return s, fmt.Errorf("network is %q, expected %q", s.Network, wantNetwork)
+	}
+	if s.Version <= minVersion {
+		return s, fmt.Errorf("version %d is not greater than min-version %d (rollback rejected)", s.Version, minVersion)
+	}
+	if maxAge > 0 {
+		gen, err := time.Parse(time.RFC3339, s.GeneratedAt)
+		if err != nil {
+			return s, fmt.Errorf("invalid generated_at %q: %w", s.GeneratedAt, err)
+		}
+		if age := time.Since(gen); age > time.Duration(maxAge)*time.Second {
+			return s, fmt.Errorf("stale snapshot: generated_at %s is older than max-age %ds", s.GeneratedAt, maxAge)
+		}
 	}
 	return s, nil
 }

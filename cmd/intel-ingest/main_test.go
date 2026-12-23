@@ -201,3 +201,146 @@ func TestUnknownXDRVersionExitsNonZeroWithoutAdvancing(t *testing.T) {
 		}
 	}
 }
+
+// chunkSource serves ledgers 1..latest and records every (start, limit) it is
+// asked for. With overshoot it ignores limit and returns that many extra
+// ledgers, the way a misbehaving endpoint would.
+type chunkSource struct {
+	latest    uint32
+	overshoot uint32
+	calls     [][2]uint32
+}
+
+func (s *chunkSource) NetworkPassphrase(context.Context) (string, error) {
+	return ingest.TestnetPassphrase, nil
+}
+func (s *chunkSource) Range(context.Context) (ingest.Range, error) {
+	return ingest.Range{Oldest: 1, Latest: s.latest}, nil
+}
+func (s *chunkSource) Ledgers(_ context.Context, start, limit uint32) ([]ingest.RawLedger, error) {
+	s.calls = append(s.calls, [2]uint32{start, limit})
+	var page []ingest.RawLedger
+	for seq := start; seq < start+limit+s.overshoot && seq <= s.latest; seq++ {
+		l := xdrtest.Ledger{Seq: seq, Prev: xdrtest.Hash(seq - 1)}
+		page = append(page, ingest.RawLedger{Sequence: seq, Hash: fmt.Sprintf("%x", xdrtest.Hash(seq)), Meta: l.Bytes()})
+	}
+	return page, nil
+}
+
+// stopAt cancels the run once the ledger stop has been handed to the sink, and
+// records the sequences it saw.
+type stopAt struct {
+	stop   uint32
+	cancel context.CancelFunc
+	seqs   []uint32
+}
+
+func (s *stopAt) Ledger(_ context.Context, f ingest.LedgerFacts) error {
+	s.seqs = append(s.seqs, f.Sequence)
+	if f.Sequence == s.stop {
+		s.cancel()
+	}
+	return nil
+}
+
+// TestIngestBatchSizeValidationAndChunking pins -batch-size (#199): it is bounded
+// to 1-200 with a default, anything else exits 2 before any source is built, it
+// is the same setting as the older -page-size, and a ledger range is fetched in
+// chunks of exactly that size, in order, with nothing skipped or repeated.
+func TestIngestBatchSizeValidationAndChunking(t *testing.T) {
+	base := []string{"-network", "testnet", "-rpc-url", "https://rpc.example", "-poll", "1ms"}
+	with := func(extra ...string) []string { return append(append([]string{}, base...), extra...) }
+
+	t.Run("invalid values exit 2 and never reach the source", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			args []string
+			want string // text the operator must see, besides the exit status
+		}{
+			{"zero", with("-start-ledger", "1", "-batch-size", "0"), "-batch-size 0"},
+			{"one over the limit", with("-start-ledger", "1", "-batch-size", "201"), "-batch-size 201"},
+			{"far over the limit", with("-start-ledger", "1", "-batch-size", "4294967295"), "-batch-size 4294967295"},
+			{"negative", with("-start-ledger", "1", "-batch-size", "-1"), "-batch-size"},
+			{"not a number", with("-start-ledger", "1", "-batch-size", "ten"), "-batch-size"},
+			{"empty", with("-start-ledger", "1", "-batch-size", ""), "-batch-size"},
+			{"old name, zero", with("-start-ledger", "1", "-page-size", "0"), "-page-size 0"},
+			{"old name, over the limit", with("-start-ledger", "1", "-page-size", "201"), "-page-size 201"},
+			{"the two names disagree", with("-start-ledger", "1", "-batch-size", "4", "-page-size", "5"), "same setting"},
+			{"a stray argument", with("-start-ledger", "1", "-batch-size", "4", "extra"), "Usage of intel-ingest"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var stderr bytes.Buffer
+				built := false
+				code := run(t.Context(), tc.args, &stderr, ingest.NewMemoryCheckpoint(), nil, func(string) (ingest.Source, error) {
+					built = true
+					return &chunkSource{latest: 1}, nil
+				})
+				if code != 2 || built || !strings.Contains(stderr.String(), tc.want) {
+					t.Fatalf("exit %d, source built=%t, stderr %q; want exit 2, no source, and %q", code, built, stderr.String(), tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("a range is fetched in chunks of exactly that size", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			args   []string
+			start  uint32
+			latest uint32
+			want   [][2]uint32
+		}{
+			{"batch 4 over 1-10: a short last chunk", with("-batch-size", "4"), 1, 10, [][2]uint32{{1, 4}, {5, 4}, {9, 4}}},
+			{"batch 1: one ledger per call", with("-batch-size", "1"), 1, 5, [][2]uint32{{1, 1}, {2, 1}, {3, 1}, {4, 1}, {5, 1}}},
+			{"batch 5 divides the range exactly", with("-batch-size", "5"), 1, 10, [][2]uint32{{1, 5}, {6, 5}}},
+			{"batch 200 covers a small range in one call", with("-batch-size", "200"), 1, 10, [][2]uint32{{1, 200}}},
+			{"the default is 10", base, 1, 25, [][2]uint32{{1, 10}, {11, 10}, {21, 10}}},
+			{"the old name still sets it", with("-page-size", "3"), 1, 7, [][2]uint32{{1, 3}, {4, 3}, {7, 3}}},
+			{"both names, same value", with("-batch-size", "3", "-page-size", "3"), 1, 7, [][2]uint32{{1, 3}, {4, 3}, {7, 3}}},
+			{"a range that starts mid-way", with("-batch-size", "3"), 6, 10, [][2]uint32{{6, 3}, {9, 3}}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				src := &chunkSource{latest: tc.latest}
+				sink := &stopAt{stop: tc.latest, cancel: cancel}
+				cp := ingest.NewMemoryCheckpoint()
+				var stderr bytes.Buffer
+				args := append(append([]string{}, tc.args...), "-start-ledger", fmt.Sprint(tc.start))
+				if code := run(ctx, args, &stderr, cp, sink, func(string) (ingest.Source, error) { return src, nil }); code != 0 {
+					t.Fatalf("exit %d: %s", code, stderr.String())
+				}
+				if fmt.Sprint(src.calls) != fmt.Sprint(tc.want) {
+					t.Errorf("getLedgers calls (start, limit) = %v, want %v", src.calls, tc.want)
+				}
+				var wantSeqs []uint32
+				for s := tc.start; s <= tc.latest; s++ {
+					wantSeqs = append(wantSeqs, s)
+				}
+				if fmt.Sprint(sink.seqs) != fmt.Sprint(wantSeqs) {
+					t.Errorf("ledgers handled = %v, want %v: none skipped, none repeated", sink.seqs, wantSeqs)
+				}
+				if seq, ok, err := cp.Last(t.Context(), entity.Testnet); err != nil || !ok || seq != tc.latest {
+					t.Errorf("checkpoint = %d, %t, %v; want %d", seq, ok, err, tc.latest)
+				}
+			})
+		}
+	})
+
+	t.Run("a source that ignores the limit halts instead of being trusted", func(t *testing.T) {
+		src := &chunkSource{latest: 10, overshoot: 2}
+		cp := ingest.NewMemoryCheckpoint()
+		sink := &stopAt{stop: 99, cancel: func() {}}
+		var stderr bytes.Buffer
+		code := run(t.Context(), with("-start-ledger", "1", "-batch-size", "2"), &stderr, cp, sink, func(string) (ingest.Source, error) { return src, nil })
+		if code != 1 || !strings.Contains(stderr.String(), ingest.HaltInconsistent) {
+			t.Fatalf("exit %d, want 1 with %s: %s", code, ingest.HaltInconsistent, stderr.String())
+		}
+		if len(sink.seqs) != 0 {
+			t.Errorf("handled %v from an oversized page; none should be", sink.seqs)
+		}
+		if _, ok, err := cp.Last(t.Context(), entity.Testnet); ok || err != nil {
+			t.Errorf("checkpoint present=%t err=%v, want none", ok, err)
+		}
+	})
+}

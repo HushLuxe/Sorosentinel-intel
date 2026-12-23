@@ -67,6 +67,8 @@ const (
 	reasonNoRPC          = "no_rpc"
 	reasonRPCError       = "rpc_error"
 	reasonNoReference    = "no_reference_list"
+	reasonNoDomain       = "no_domain"
+	reasonStdinInput     = "stdin_input"
 )
 
 // check is one observation. Facts hold sanitized, untrusted-derived values;
@@ -111,12 +113,18 @@ type errorReport struct {
 
 // document is the stable `sorosentinel.toml/1` output.
 type document struct {
-	Schema     string           `json:"schema"`
-	AsOf       string           `json:"as_of"`
-	Network    string           `json:"network"`
-	Domain     string           `json:"domain"`
-	URL        string           `json:"url"`
-	Status     string           `json:"status"`
+	Schema  string `json:"schema"`
+	AsOf    string `json:"as_of"`
+	Network string `json:"network"`
+	Domain  string `json:"domain"`
+	URL     string `json:"url"`
+	Status  string `json:"status"`
+	// Findings and NotChecked are the CI-facing summary (#243): every
+	// finding check flattened in document order, and the coverage gaps,
+	// at the top level so CI can parse them without walking checks and
+	// currencies. They are derived in settle(), never set by hand.
+	Findings   []check          `json:"findings"`
+	NotChecked []gap            `json:"not_checked"`
 	Fetch      *fetchReport     `json:"fetch,omitempty"`
 	Checks     []check          `json:"checks"`
 	Currencies []currencyReport `json:"currencies"`
@@ -169,6 +177,26 @@ func (d *document) settle() {
 	}
 	d.Coverage.NotChecked = dedupeGaps(d.Coverage.NotChecked)
 	d.Coverage.Checks = performed(d)
+	// Derive the CI summary last, from the settled checks, in document
+	// order (top-level checks, then each currency's checks in file
+	// order) so repeated runs over the same input are byte-identical.
+	d.Findings = []check{}
+	for _, c := range d.Checks {
+		if c.Result == resultFinding {
+			d.Findings = append(d.Findings, c)
+		}
+	}
+	for _, cur := range d.Currencies {
+		for _, c := range cur.Checks {
+			if c.Result == resultFinding {
+				d.Findings = append(d.Findings, c)
+			}
+		}
+	}
+	d.NotChecked = d.Coverage.NotChecked
+	if d.NotChecked == nil {
+		d.NotChecked = []gap{}
+	}
 }
 
 // dedupeGaps keeps coverage reproducible: the same (id, reason) appears once,
@@ -246,6 +274,8 @@ func analyze(ctx context.Context, in input, g getter, c chain) document {
 		// the shape of `sorosentinel.toml/1` does not change with the input.
 		Checks:     []check{},
 		Currencies: []currencyReport{},
+		Findings:   []check{},
+		NotChecked: []gap{},
 	}
 	url, err := fetcher.StellarTOMLURL(in.Domain)
 	if err != nil {
@@ -303,34 +333,70 @@ func analyze(ctx context.Context, in input, g getter, c chain) document {
 	sum := sha256.Sum256(res.Body)
 	d.Fetch.TOMLSHA256 = hex.EncodeToString(sum[:])
 
-	if containsSecretSeed(string(res.Body)) {
+	checkBody(ctx, in, &d, res.Body, c)
+	d.settle()
+	return d
+}
+
+// analyzeStdin lints a stellar.toml read from stdin. The body is capped at the
+// same limit as a fetched file; checks that need an HTTP response are recorded
+// as not checked, never assumed to pass.
+func analyzeStdin(ctx context.Context, in input, body []byte, c chain) document {
+	d := document{
+		Schema:     schemaID,
+		AsOf:       in.AsOf.UTC().Format(time.RFC3339),
+		Network:    string(in.Network),
+		Domain:     in.Domain,
+		Status:     statusUnanalyzable,
+		Checks:     []check{},
+		Currencies: []currencyReport{},
+	}
+	l := &linter{in: in, doc: &d}
+	for _, id := range []string{checkURL, checkFetch, checkCORS, checkContentType} {
+		l.notChecked(id, reasonStdinInput)
+	}
+	if len(body) > fetcher.MaxBodyBytes {
+		d.Checks = append(d.Checks, check{ID: checkSize, Result: resultUnanalyz,
+			Facts: map[string]string{"reason": reasonTooLarge, "bytes": strconv.Itoa(len(body))}})
+		d.settle()
+		return d
+	}
+	d.Checks = append(d.Checks, check{ID: checkSize, Result: resultOK,
+		Facts: map[string]string{"bytes": strconv.Itoa(len(body))}})
+	checkBody(ctx, in, &d, body, c)
+	d.settle()
+	return d
+}
+
+// checkBody applies the checks that do not depend on an HTTP response. It
+// returns false when the body is not parseable TOML; the caller settles the
+// document either way.
+func checkBody(ctx context.Context, in input, d *document, body []byte, c chain) bool {
+	if containsSecretSeed(string(body)) {
 		// Never echo the value: the fact states presence only.
 		d.Checks = append(d.Checks, check{ID: checkSecretKey, Result: resultFinding,
 			Facts: map[string]string{"present": "true", "value": "redacted"}})
 	}
-
-	doc, err := tomldoc.Parse(res.Body)
+	doc, err := tomldoc.Parse(body)
 	if err != nil {
 		d.Checks = append(d.Checks, check{ID: checkParse, Result: resultUnanalyz,
 			Facts: map[string]string{"reason": "syntax"}})
-		d.settle()
-		return d
+		return false
 	}
 	parse := check{ID: checkParse, Result: resultOK}
-	if len(strings.TrimSpace(string(res.Body))) == 0 {
+	if len(strings.TrimSpace(string(body))) == 0 {
 		// Valid TOML, nothing in it: a note, not an error (BUILD_PLAN_3-10 #6).
 		parse.Result = resultNote
 		parse.Facts = map[string]string{"reason": "empty_document"}
 	}
 	d.Checks = append(d.Checks, parse)
 
-	l := &linter{in: in, doc: &d}
+	l := &linter{in: in, doc: d}
 	l.networkPassphrase(doc)
 	l.accounts(doc)
 	l.currencies(ctx, doc, c)
 	l.lookalike()
-	d.settle()
-	return d
+	return true
 }
 
 // linter carries the state shared by the check groups.
@@ -462,7 +528,7 @@ func (l *linter) currencies(ctx context.Context, doc tomldoc.Doc, c chain) {
 		if key != "" {
 			if first, dup := seen[key]; dup {
 				add(check{ID: checkCurrencyDup, Result: resultFinding,
-					Facts: map[string]string{"first_index": strconv.Itoa(first)}})
+					Facts: map[string]string{"reason": "duplicate", "first_index": strconv.Itoa(first)}})
 			} else {
 				seen[key] = i
 				add(check{ID: checkCurrencyDup, Result: resultOK})
@@ -478,14 +544,24 @@ func (l *linter) currencies(ctx context.Context, doc tomldoc.Doc, c chain) {
 	if len(linked) > 0 {
 		l.notChecked(checkCurrencyLink, "linked_file_not_fetched")
 	}
-	if c == nil && len(awaiting) > 0 {
-		l.notChecked(checkHomeDomain, reasonNoRPC)
+	if len(awaiting) > 0 {
+		switch {
+		case l.in.Domain == "":
+			l.notChecked(checkHomeDomain, reasonNoDomain)
+		case c == nil:
+			l.notChecked(checkHomeDomain, reasonNoRPC)
+		}
 	}
 }
 
 // homeDomain compares the issuer's on-chain home_domain with the domain the
 // file was served from. A failed call is a coverage gap, never a pass.
 func (l *linter) homeDomain(ctx context.Context, c chain, rep *currencyReport, issuer string) {
+	if l.in.Domain == "" {
+		rep.Checks = append(rep.Checks, check{ID: checkHomeDomain, Result: resultNotChecked,
+			Facts: map[string]string{"reason": reasonNoDomain}})
+		return
+	}
 	if c == nil {
 		rep.Checks = append(rep.Checks, check{ID: checkHomeDomain, Result: resultNotChecked,
 			Facts: map[string]string{"reason": reasonNoRPC}})
@@ -506,7 +582,7 @@ func (l *linter) homeDomain(ctx context.Context, c chain, rep *currencyReport, i
 	default:
 		norm, nerr := entity.NormalizeKey(entity.Domain, hd)
 		switch {
-		case nerr != nil:
+		case nerr != nil || !validHomeDomain(hd):
 			rep.Checks = append(rep.Checks, check{ID: checkHomeDomain, Result: resultFinding,
 				Facts: map[string]string{"reason": "onchain_value_not_a_domain", "onchain": clean(hd, 64)}})
 		case norm == l.in.Domain:
@@ -520,6 +596,10 @@ func (l *linter) homeDomain(ctx context.Context, c chain, rep *currencyReport, i
 }
 
 func (l *linter) lookalike() {
+	if l.in.Domain == "" {
+		l.notChecked(checkLookalike, reasonNoDomain)
+		return
+	}
 	if len(l.in.Reference) == 0 {
 		l.notChecked(checkLookalike, reasonNoReference)
 		return

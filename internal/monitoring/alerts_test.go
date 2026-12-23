@@ -3,6 +3,7 @@ package monitoring_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -386,6 +387,85 @@ func TestCommittedArtifactsMatchTable(t *testing.T) {
 	}
 }
 
+// checkMonitoringConfigInSync compares a committed monitoring artifact with the
+// bytes the Go generator produces for it. A drift returns an error that names
+// the file, both sizes, the first differing byte and the command that fixes it,
+// so the failure is actionable without reading this test (intel #228).
+func checkMonitoringConfigInSync(relPath string, committed, generated []byte) error {
+	if bytes.Equal(committed, generated) {
+		return nil
+	}
+	first := 0
+	for first < len(committed) && first < len(generated) && committed[first] == generated[first] {
+		first++
+	}
+	return fmt.Errorf("%s is out of sync with Go monitoring definitions (committed %d bytes, generated %d bytes, first diff at byte %d); run `go run ./cmd/gen-alerts` (or `make gen-alerts`) to regenerate",
+		relPath, len(committed), len(generated), first)
+}
+
+// TestMonitoringConfigsInSync keeps deploy/monitoring in lock step with the Go
+// generator and proves a drift fails with the command that regenerates it.
+func TestMonitoringConfigsInSync(t *testing.T) {
+	configs := []struct {
+		relPath string
+		render  func() ([]byte, error)
+	}{
+		{"deploy/monitoring/alert-policies.json", monitoring.RenderAlertPolicies},
+		{"deploy/monitoring/log-metrics.json", monitoring.RenderLogMetrics},
+	}
+	t.Run("committed_files_match_in_memory_generator", func(t *testing.T) {
+		for _, cfg := range configs {
+			generated, err := cfg.render()
+			if err != nil {
+				t.Fatalf("%s: render: %v", cfg.relPath, err)
+			}
+			if len(generated) == 0 {
+				t.Fatalf("%s: the generator returned no bytes", cfg.relPath)
+			}
+			committed, err := os.ReadFile(filepath.Join("..", "..", cfg.relPath))
+			if err != nil {
+				t.Fatalf("%s: read committed file: %v", cfg.relPath, err)
+			}
+			if len(committed) == 0 {
+				t.Fatalf("%s: the committed file is empty", cfg.relPath)
+			}
+			if err := checkMonitoringConfigInSync(cfg.relPath, committed, generated); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	t.Run("drift_detection_reports_actionable_gen_alerts_command", func(t *testing.T) {
+		for _, cfg := range configs {
+			generated, err := cfg.render()
+			if err != nil {
+				t.Fatalf("%s: render: %v", cfg.relPath, err)
+			}
+			flipped := append([]byte(nil), generated...)
+			flipped[len(flipped)/2] ^= 0xff
+			drifts := map[string][]byte{
+				"flipped byte":     flipped,
+				"trailing newline": append(append([]byte(nil), generated...), '\n'),
+				"truncated":        append([]byte(nil), generated[:len(generated)/2]...),
+			}
+			for name, drifted := range drifts {
+				if bytes.Equal(generated, drifted) {
+					t.Fatalf("%s: %s mutation did not change the bytes", cfg.relPath, name)
+				}
+				err := checkMonitoringConfigInSync(cfg.relPath, generated, drifted)
+				if err == nil {
+					t.Errorf("%s: %s drift went undetected", cfg.relPath, name)
+					continue
+				}
+				for _, want := range []string{cfg.relPath, "cmd/gen-alerts", "make gen-alerts"} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("%s: %s drift error %q does not mention %q", cfg.relPath, name, err, want)
+					}
+				}
+			}
+		}
+	})
+}
+
 // TestCountFieldsMapToCloudNumbers pins the two counts onto the two Cloud numbers
 // they each mean: min_events is the per-window event floor (thresholdValue, one
 // lower because the comparison is GT) and datapoints is how many consecutive
@@ -564,5 +644,78 @@ func TestDetectorMetricsCountersAndBoundedLabels(t *testing.T) {
 		if !strings.Contains(logged, want) {
 			t.Errorf("structured log missing %s:\n%s", want, logged)
 		}
+	}
+}
+
+// TestSnapshotAgeAlertFiresAtHalfMaxAge pins BUILD_PLAN_SOLID S1: an operator is
+// paged once the newest snapshot is half of the clients' max age old, which
+// leaves the other half to publish before any Guard client goes stale.
+func TestSnapshotAgeAlertFiresAtHalfMaxAge(t *testing.T) {
+	a := monitoring.ByID(monitoring.SnapshotAgeHalfMax)
+	if a == nil {
+		t.Fatalf("no %s rule in the table", monitoring.SnapshotAgeHalfMax)
+	}
+	half := monitoring.ClientMaxAge / 2
+	window, err := time.ParseDuration(a.Window)
+	if err != nil {
+		t.Fatalf("window %q: %v", a.Window, err)
+	}
+	if window != half {
+		t.Errorf("window = %s, want half of the %s client max age (%s)", window, monitoring.ClientMaxAge, half)
+	}
+	if got := monitoring.SnapshotAgeWindow(900 * time.Second); got != "450s" {
+		t.Errorf("SnapshotAgeWindow(900s) = %q, want 450s", got)
+	}
+	if !a.Absent || a.Msg != "snapshot published" || a.Component != "intel-worker" {
+		t.Errorf("%s must be an absence rule on the worker's publish line, got absent=%v msg=%q component=%q",
+			a.ID, a.Absent, a.Msg, a.Component)
+	}
+	if a.Severity != monitoring.Page {
+		t.Errorf("%s severity = %s, want page: clients go stale if nobody acts", a.ID, a.Severity)
+	}
+	if a.Filter() != `jsonPayload.msg="snapshot published"` {
+		t.Errorf("%s filter = %q", a.ID, a.Filter())
+	}
+
+	// The generated policy carries the same numbers an operator will see.
+	var policy map[string]any
+	for _, p := range monitoring.Policies() {
+		if p["userLabels"].(map[string]string)["alert_id"] == a.ID {
+			policy = p
+		}
+	}
+	if policy == nil {
+		t.Fatalf("no generated policy for %s", a.ID)
+	}
+	cond := policy["conditions"].([]any)[0].(map[string]any)
+	absent, ok := cond["conditionAbsent"].(map[string]any)
+	if !ok {
+		t.Fatalf("%s policy has no conditionAbsent: %v", a.ID, cond)
+	}
+	if absent["duration"] != "1800s" {
+		t.Errorf("duration = %v, want 1800s (half of 3600 s)", absent["duration"])
+	}
+	if absent["filter"] != `metric."logging.googleapis.com/user/intel_snapshot_age_half_max_age"` {
+		t.Errorf("filter = %v", absent["filter"])
+	}
+	agg := absent["aggregations"].([]any)[0].(map[string]any)
+	if agg["alignmentPeriod"] != "1800s" {
+		t.Errorf("alignment period = %v, want 1800s", agg["alignmentPeriod"])
+	}
+	if trigger := absent["trigger"].(map[string]any); trigger["count"] != 1 {
+		t.Errorf("trigger count = %v, want 1", trigger["count"])
+	}
+	labels := policy["userLabels"].(map[string]string)
+	if labels["severity"] != "page" || labels["runbook"] != runbookPath+"#snapshot-age-half-max-age" {
+		t.Errorf("labels = %v", labels)
+	}
+
+	// It must fire before clients go stale, and the interval heartbeat must still
+	// be the earlier warning at the default publish interval.
+	stale := monitoring.ByID(monitoring.SnapshotStale)
+	staleWindow, _ := time.ParseDuration(stale.Window)
+	if window >= monitoring.ClientMaxAge || staleWindow > window {
+		t.Errorf("windows out of order: stale %s, half max age %s, max age %s",
+			staleWindow, window, monitoring.ClientMaxAge)
 	}
 }

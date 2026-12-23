@@ -7,5 +7,6 @@ deploy
 docs
 **/*_test.go
 testdata
-*.pem
-.env*
+# Secrets at any depth: a bare pattern only matches at the context root.
+**/*.pem
+**/.env*

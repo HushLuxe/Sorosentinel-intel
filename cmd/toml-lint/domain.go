@@ -16,6 +16,22 @@ import (
 // attacker-controlled, but it is still read with a cap.
 const maxReference = 1000
 
+// maxHomeDomainBytes is the classic Stellar account home_domain limit
+// (SetOptionsOp.home_domain is a string32).
+const maxHomeDomainBytes = 32
+
+// validHomeDomain reports whether s is a Stellar account home_domain: an ASCII
+// domain name no longer than 32 bytes, without scheme, port, path or other URL
+// components. Punycode (xn--) labels are ASCII and pass the same domain-shape
+// rules.
+func validHomeDomain(s string) bool {
+	if len(s) == 0 || len(s) > maxHomeDomainBytes {
+		return false
+	}
+	_, err := entity.NormalizeKey(entity.Domain, s)
+	return err == nil
+}
+
 // errOffSite marks a redirect the host policy refuses. The fetcher wraps it in
 // ErrBlocked, so a caller can tell "off-site redirect" from "private address".
 var errOffSite = errors.New("redirect off site")

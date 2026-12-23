@@ -39,6 +39,7 @@ const (
 	SnapshotSignFailed = "SNAPSHOT_SIGN_FAILED"
 	SnapshotFailed     = "SNAPSHOT_PUBLISH_FAILED"
 	SnapshotStale      = "SNAPSHOT_STALE"
+	SnapshotAgeHalfMax = "SNAPSHOT_AGE_HALF_MAX_AGE"
 	SnapshotRejected   = "SNAPSHOT_FILE_REJECTED"
 	IngestLag          = "INGEST_LAG"
 	ApiErrorRate       = "API_ERROR_RATE"
@@ -153,6 +154,20 @@ func heartbeat(id, title, summary, action string, sev Severity, component, msg, 
 		Component: component, Msg: msg, Metric: metric, Window: window, Absent: true}
 }
 
+// ClientMaxAge is the snapshot age at which Guard clients stop trusting the last
+// verified snapshot and show the stale state. It mirrors Guard's
+// DEFAULT_MAX_AGE_SECONDS (packages/core/src/intel/snapshot.ts), which is 3600 s
+// and still carries TODO(verify): the product value is unconfirmed, and
+// BUILD_PLAN_SOLID.md proposes 900 s. Change both together.
+const ClientMaxAge = 3600 * time.Second
+
+// SnapshotAgeWindow is how long publishing may stop before the staleness alert
+// fires: half of the clients' max age (BUILD_PLAN_SOLID S1), so an operator has
+// the other half to act before any client goes stale.
+func SnapshotAgeWindow(maxAge time.Duration) string {
+	return fmt.Sprintf("%ds", int64((maxAge/2)/time.Second))
+}
+
 // Alerts is the taxonomy, page-worthy rules first. The order only affects the
 // generated files, so it is kept readable rather than alphabetical.
 var Alerts = []Alert{
@@ -203,6 +218,11 @@ var Alerts = []Alert{
 		"No snapshot has been published in twice the publish interval, so Guard clients are approaching their max-age refusal.",
 		"Confirm the worker is running and its publish loop is not logging failures.",
 		Page, "intel-worker", "snapshot published", "intel_snapshot_published", "600s"),
+	heartbeat(SnapshotAgeHalfMax,
+		"The newest snapshot is half way to the clients' max age",
+		"No snapshot has been published for half of the Guard clients' max age, so clients go stale if nothing publishes in the other half.",
+		"Get a snapshot published before the max age runs out: start with the worker and its publish failures.",
+		Page, "intel-worker", "snapshot published", "intel_snapshot_age_half_max_age", SnapshotAgeWindow(ClientMaxAge)),
 	heartbeat(IngestLag,
 		"Ingestion has made no progress",
 		"No ledger was processed for fifteen minutes without a halt being reported: the worker is stuck, not stopped.",

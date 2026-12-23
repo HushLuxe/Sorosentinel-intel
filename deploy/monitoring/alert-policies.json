@@ -328,6 +328,40 @@
         "conditionAbsent": {
           "aggregations": [
             {
+              "alignmentPeriod": "1800s",
+              "crossSeriesReducer": "REDUCE_SUM",
+              "perSeriesAligner": "ALIGN_SUM"
+            }
+          ],
+          "duration": "1800s",
+          "filter": "metric.\"logging.googleapis.com/user/intel_snapshot_age_half_max_age\"",
+          "trigger": {
+            "count": 1
+          }
+        },
+        "displayName": "SNAPSHOT_AGE_HALF_MAX_AGE"
+      }
+    ],
+    "displayName": "intel: The newest snapshot is half way to the clients' max age",
+    "notificationChannels": [
+      "projects/PROJECT_ID/notificationChannels/CHANNEL_ID"
+    ],
+    "userLabels": {
+      "alert_id": "SNAPSHOT_AGE_HALF_MAX_AGE",
+      "component": "intel-worker",
+      "first_action": "Get a snapshot published before the max age runs out: start with the worker and its publish failures.",
+      "runbook": "docs/runbooks/oncall-alerts.md#snapshot-age-half-max-age",
+      "severity": "page",
+      "summary": "No snapshot has been published for half of the Guard clients' max age, so clients go stale if nothing publishes in the other half."
+    }
+  },
+  {
+    "combiner": "OR",
+    "conditions": [
+      {
+        "conditionAbsent": {
+          "aggregations": [
+            {
               "alignmentPeriod": "900s",
               "crossSeriesReducer": "REDUCE_SUM",
               "perSeriesAligner": "ALIGN_SUM"

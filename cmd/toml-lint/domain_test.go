@@ -25,6 +25,42 @@ func TestCleanStripsHiddenCharacters(t *testing.T) {
 	}
 }
 
+// validHomeDomain enforces the classic Stellar home_domain shape: an ASCII
+// domain of at most 32 bytes with no scheme, port, path or invalid characters.
+func TestValidHomeDomain(t *testing.T) {
+	valid := []string{
+		"example.com",
+		"sub.example.com",
+		"xn--bcher-kva.example",                  // punycode label
+		"XN--BCHER-KVA.EXAMPLE",                  // uppercase ASCII is normalized
+		strings.Repeat("a", 20) + ".example.com", // exactly 32 bytes
+	}
+	for _, d := range valid {
+		if !validHomeDomain(d) {
+			t.Errorf("valid domain %q rejected", d)
+		}
+	}
+	invalid := map[string]string{
+		"over 32 bytes":    strings.Repeat("a", 21) + ".example.com",
+		"over 32 punycode": "xn--bcher-kva-" + strings.Repeat("a", 20) + ".example",
+		"embedded scheme":  "https://example.com",
+		"trailing path":    "example.com/stellar.toml",
+		"port":             "example.com:443",
+		"invalid chars":    "exa_mple.com",
+		"space":            "exa mple.com",
+		"non-ASCII":        "exämple.com",
+		"single label":     "localhost",
+		"empty":            "",
+	}
+	for name, d := range invalid {
+		t.Run(name, func(t *testing.T) {
+			if validHomeDomain(d) {
+				t.Fatalf("invalid domain %q accepted", d)
+			}
+		})
+	}
+}
+
 func TestCleanOrRedacted(t *testing.T) {
 	seed := seed()
 	if got := cleanOrRedacted("issuer "+seed, 100); got != "redacted" {

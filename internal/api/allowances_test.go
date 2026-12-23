@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -117,6 +118,43 @@ func TestAllowancesMuxedOwnerNormalized(t *testing.T) {
 	if len(st.asked) != 1 || st.asked[0].Key != owner || st.asked[0].Network != entity.Testnet {
 		t.Errorf("asked = %+v", st.asked)
 	}
+}
+
+func TestAllowancesMuxedAndInvalidAccount(t *testing.T) {
+	owner := gKey(9)
+	page := store.AllowancePage{
+		LatestLedger: 130, HasLatest: true,
+		CoveredFrom: 100, CoveredTo: 120, HasCoverage: true,
+		Entries: []store.AllowanceEntry{
+			{Token: cKey(5), Spender: gKey(2), Amount: "42", ExpirationLedger: 0, LastEventLedger: 110},
+		},
+	}
+	st := &fakeStore{allowance: map[string]store.AllowancePage{"public|" + owner: page}}
+
+	// A valid M... input returns the same allowances as its underlying G...
+	recM := do(t, newServer(t, st, "", nil), "GET", allowancesPath(mKey(t, owner, 42), "network=public"), "", nil)
+	recG := do(t, newServer(t, st, "", nil), "GET", allowancesPath(owner, "network=public"), "", nil)
+	if recM.Code != http.StatusOK || recG.Code != http.StatusOK {
+		t.Fatalf("status %d / %d: %s %s", recM.Code, recG.Code, recM.Body, recG.Body)
+	}
+	rawM := recM.Body.String() // capture before decode drains the buffer
+	muxed := decode[AllowancesResponse](t, recM)
+	direct := decode[AllowancesResponse](t, recG)
+	if muxed.Account != owner {
+		t.Errorf("account = %q, want the G... account %q", muxed.Account, owner)
+	}
+	if !reflect.DeepEqual(muxed.Allowances, direct.Allowances) {
+		t.Errorf("muxed allowances %+v differ from G... allowances %+v", muxed.Allowances, direct.Allowances)
+	}
+
+	// A malformed account is rejected with the structured 400 envelope.
+	rec := do(t, newServer(t, &fakeStore{}, "", nil), "GET", allowancesPath("GNOTAKEY", ""), "", nil)
+	if rec.Code != http.StatusBadRequest || errorCode(t, rec) != string(entity.ErrInvalidKey) {
+		t.Fatalf("invalid: status %d body %s", rec.Code, rec.Body)
+	}
+
+	// The successful response conforms to schemas/jsonschema/Allowances.json.
+	loadSchemas(t).check(t, "allowances (muxed)", "Allowances", []byte(rawM))
 }
 
 func TestAllowancesBadInput(t *testing.T) {

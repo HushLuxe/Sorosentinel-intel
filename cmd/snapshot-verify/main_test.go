@@ -19,6 +19,11 @@ import (
 
 func buildSigned(t *testing.T) (snapshot.Snapshot, ed25519.PublicKey) {
 	t.Helper()
+	return buildSignedAt(t, 7, time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC))
+}
+
+func buildSignedAt(t *testing.T, version uint64, generatedAt time.Time) (snapshot.Snapshot, ed25519.PublicKey) {
+	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -29,8 +34,8 @@ func buildSigned(t *testing.T) (snapshot.Snapshot, ed25519.PublicKey) {
 	}
 	s, err := snapshot.Build(snapshot.Input{
 		Network:        entity.Public,
-		Version:        7,
-		GeneratedAt:    time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC),
+		Version:        version,
+		GeneratedAt:    generatedAt,
 		RulesetVersion: "2026.12.1",
 	}, signer)
 	if err != nil {
@@ -136,5 +141,110 @@ func TestRunUsage(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if code := run(nil, &stdout, &stderr); code != 2 {
 		t.Fatalf("exit %d, want 2", code)
+	}
+}
+
+func TestSnapshotVerifyCLIExitCodes(t *testing.T) {
+	fresh, freshPub := buildSignedAt(t, 7, time.Now().UTC().Truncate(time.Second))
+	freshPath := writeSnapshot(t, fresh)
+	pubHex := hex.EncodeToString(freshPub)
+
+	badSig, badSigPub := buildSigned(t)
+	sig, err := base64.StdEncoding.DecodeString(badSig.Signature)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig[0] ^= 0x01
+	badSig.Signature = base64.StdEncoding.EncodeToString(sig)
+	badSigPath := writeSnapshot(t, badSig)
+
+	stale, stalePub := buildSignedAt(t, 7, time.Now().UTC().Add(-2*time.Hour).Truncate(time.Second))
+	stalePath := writeSnapshot(t, stale)
+
+	malformedPath := filepath.Join(t.TempDir(), "malformed.json")
+	if err := os.WriteFile(malformedPath, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name     string
+		args     []string
+		wantCode int
+		wantErr  string
+	}{
+		{
+			name:     "valid",
+			args:     []string{"-file", freshPath, "-public-key", pubHex, "-key-id", fresh.KeyID, "-network", fresh.Network, "-max-age", "3600"},
+			wantCode: 0,
+		},
+		{
+			name:     "bad signature",
+			args:     []string{"-file", badSigPath, "-public-key", hex.EncodeToString(badSigPub)},
+			wantCode: 1,
+			wantErr:  "signature",
+		},
+		{
+			name:     "wrong key_id",
+			args:     []string{"-file", freshPath, "-public-key", pubHex, "-key-id", "some-other-key"},
+			wantCode: 1,
+			wantErr:  "key_id",
+		},
+		{
+			name:     "wrong network",
+			args:     []string{"-file", freshPath, "-public-key", pubHex, "-network", "testnet"},
+			wantCode: 1,
+			wantErr:  "network",
+		},
+		{
+			name:     "stale max-age",
+			args:     []string{"-file", stalePath, "-public-key", hex.EncodeToString(stalePub), "-max-age", "3600"},
+			wantCode: 1,
+			wantErr:  "stale",
+		},
+		{
+			name:     "malformed JSON",
+			args:     []string{"-file", malformedPath, "-public-key", pubHex},
+			wantCode: 1,
+			wantErr:  "malformed",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := run(tc.args, &stdout, &stderr)
+			if code != tc.wantCode {
+				t.Fatalf("exit %d, want %d; stderr: %s", code, tc.wantCode, stderr.String())
+			}
+			if tc.wantErr != "" && !strings.Contains(stderr.String(), tc.wantErr) {
+				t.Fatalf("stderr = %q, want it to name %q", stderr.String(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestSnapshotVerifyRejectsRollback(t *testing.T) {
+	s, pub := buildSignedAt(t, 5, time.Now().UTC().Truncate(time.Second))
+	path := writeSnapshot(t, s)
+	pubHex := hex.EncodeToString(pub)
+
+	for _, tc := range []struct {
+		name     string
+		minVer   string
+		wantCode int
+	}{
+		{name: "older rejected", minVer: "6", wantCode: 1},
+		{name: "equal rejected", minVer: "5", wantCode: 1},
+		{name: "higher passes", minVer: "4", wantCode: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := run([]string{"-file", path, "-public-key", pubHex, "-min-version", tc.minVer}, &stdout, &stderr)
+			if code != tc.wantCode {
+				t.Fatalf("exit %d, want %d; stderr: %s", code, tc.wantCode, stderr.String())
+			}
+			if tc.wantCode != 0 && !strings.Contains(stderr.String(), "rollback") {
+				t.Fatalf("stderr = %q, want a rollback message", stderr.String())
+			}
+		})
 	}
 }

@@ -12,9 +12,11 @@ deployment decisions are taken. Each section that waits on a decision says so:
 Related: [`docs/site/verifying-snapshots.md`](../site/verifying-snapshots.md)
 (format, signed bytes, verification order), `schemas/snapshot-signing.md`
 (approved format version 1), [`oncall-alerts.md`](oncall-alerts.md)
-(`SNAPSHOT_SIGN_FAILED`, snapshot heartbeat), `internal/pipeline/publish.go`
-(what the worker writes) and `internal/snapshot/keyfile.go` (the interim
-signer).
+(`SNAPSHOT_SIGN_FAILED`, snapshot heartbeat),
+[`false-positive-dispute-revocation.md`](false-positive-dispute-revocation.md)
+(dispute revocation and next-snapshot verification),
+`internal/pipeline/publish.go` (what the worker writes) and
+`internal/snapshot/keyfile.go` (the interim signer).
 
 **Nothing is published yet.** There is no production key, no public URL and no
 deployed worker; `docs/site/status.md` records both. Nothing here changes the
@@ -24,18 +26,18 @@ snapshot format: format version 1 is approved and stays as it is.
 
 Verified in code on 2026-12-03:
 
-| Fact | Value | Source |
-|---|---|---|
-| Files per publish | `snapshot-<network>-<version>.json`, then `snapshot-<network>-latest.json`, each via temp file, fsync and rename | `internal/pipeline/publish.go` (`VersionedName`, `LatestName`, `writeAtomic`) |
-| Version | the next value from the database per network; it does not reset when the signing key changes | `internal/pipeline/publish.go` (`NextSnapshotVersion`) |
-| Interval | `-snapshot-interval`, default 5m, minimum 10s | `cmd/intel-worker/main.go` |
-| Entries | 128-bit hashes of canonical keys; a snapshot names no entity | `internal/snapshot/snapshot.go` |
-| Entry cap | 1,000,000; Guard refuses a larger snapshot as `malformed` | `internal/snapshot/snapshot.go` (`MaxEntries`) |
-| Signing | plain Ed25519 over the rebuilt payload; one `key_id` and one signature per snapshot | `schemas/snapshot-signing.md` |
-| Key id pattern | `[a-z0-9-]{1,64}` | `internal/snapshot/snapshot.go` |
-| Key file | one PEM PKCS#8 Ed25519 block, regular file, at most 4 KiB, mode 0600; anything else is refused with an error that never contains key bytes | `internal/snapshot/keyfile.go` |
-| Client max age | 3600 s default in Guard, marked `TODO: confirm the product value`; `BUILD_PLAN_SOLID.md` proposes 900 s | `packages/core/src/intel/snapshot.ts` (`DEFAULT_MAX_AGE_SECONDS`) |
-| Alerts | a signing failure is its own alert; the heartbeat fires at twice the interval (600 s at the 5 min default) | `deploy/monitoring/alert-policies.json`, `docs/runbooks/oncall-alerts.md` |
+| Fact              | Value                                                                                                                                                                      | Source                                                                        |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| Files per publish | `snapshot-<network>-<version>.json`, then `snapshot-<network>-latest.json`, each via temp file, fsync and rename                                                           | `internal/pipeline/publish.go` (`VersionedName`, `LatestName`, `writeAtomic`) |
+| Version           | the next value from the database per network; it does not reset when the signing key changes                                                                               | `internal/pipeline/publish.go` (`NextSnapshotVersion`)                        |
+| Interval          | `-snapshot-interval`, default 5m, minimum 10s                                                                                                                              | `cmd/intel-worker/main.go`                                                    |
+| Entries           | 128-bit hashes of canonical keys; a snapshot names no entity                                                                                                               | `internal/snapshot/snapshot.go`                                               |
+| Entry cap         | 1,000,000; Guard refuses a larger snapshot as `malformed`                                                                                                                  | `internal/snapshot/snapshot.go` (`MaxEntries`)                                |
+| Signing           | plain Ed25519 over the rebuilt payload; one `key_id` and one signature per snapshot                                                                                        | `schemas/snapshot-signing.md`                                                 |
+| Key id pattern    | `[a-z0-9-]{1,64}`                                                                                                                                                          | `internal/snapshot/snapshot.go`                                               |
+| Key file          | one PEM PKCS#8 Ed25519 block, regular file, at most 4 KiB, mode 0600; anything else is refused with an error that never contains key bytes                                 | `internal/snapshot/keyfile.go`                                                |
+| Client max age    | 3600 s default in Guard, marked `TODO: confirm the product value`; `BUILD_PLAN_SOLID.md` proposes 900 s                                                                    | `packages/core/src/intel/snapshot.ts` (`DEFAULT_MAX_AGE_SECONDS`)             |
+| Alerts            | a signing failure is its own alert; the heartbeat fires at twice the interval (600 s at the 5 min default), and a second one at half the client max age (1800 s at 3600 s) | `deploy/monitoring/alert-policies.json`, `docs/runbooks/oncall-alerts.md`     |
 
 Publishing is a loop inside `intel-worker`, not a separate job. The worker must
 hold the network's writer lock, so run exactly one worker per network.
@@ -120,6 +122,11 @@ A live asset that fails verification is reported and treated as version 0, so
 a newer verified file still publishes. The script refuses `CI=true` and exits
 non-zero on any failure; a timer that sees a non-zero exit should alert.
 
+The script has an offline test suite: `scripts/publish-snapshot-test.sh` stubs
+`curl`, `gh` and the verifier to check that a missing snapshot dir, a failed
+verification and a non-increasing version all stop before any upload. It makes
+no GitHub API calls.
+
 Clients verify in this order and stop at the first failure: `malformed`,
 `revoked_key`, `unknown_key`, `bad_signature`, `network_mismatch`, `rollback`
 (when the client stores a `minVersion`), `stale`, `from_future`
@@ -140,6 +147,10 @@ snapshot is never partially trusted.
 - **Alerts.** `SNAPSHOT_SIGN_FAILED` means the signing call failed, so no
   snapshot exists at all — not a slow publish. The heartbeat alert fires when
   publishing stops or slows beyond twice the interval (600 s at the default).
+  `SNAPSHOT_AGE_HALF_MAX_AGE` fires when no snapshot has been published for
+  half of the clients' max age (1800 s at 3600 s), the point after which clients
+  go stale unless something publishes; its window follows `ClientMaxAge` in
+  `internal/monitoring/alerts.go`, so change it with Guard's default.
   Both are described in [`oncall-alerts.md`](oncall-alerts.md); the deploy
   policies are in `deploy/monitoring/alert-policies.json`.
 - **A host down for a day** leaves every client stale. Recovery is restarting
@@ -194,17 +205,39 @@ From `BUILD_PLAN_SOLID.md` S1. The Guard verifier reasons exist today; the
 client fetch paths for the CLI, playground and extension are later steps of
 S1 and are not implemented yet.
 
-| State | Required behaviour |
-|---|---|
-| Snapshot has 0 entries | Accepted. The result shows `generated_at` and the entry count; the status follows the normal rules and `NC-` codes still list what was not checked. An empty list never means no issues were found. |
-| Download fails or times out | `partial` with `NC-COUNTERPARTY-SIGNALS` and a banner naming the failure. `check` exits 3; `snapshot fetch` exits 5 (S1 steps 4–6). |
-| Bad signature, unknown or revoked `key_id`, wrong network, older `version` | Rejected with the matching reason and how to fix it; never used. |
-| Stale (older than `maxAge`) | The stale state; counterparty checks are not used. |
-| Oversized or malformed JSON | Rejected before parsing past the size cap (Guard's cap matches `MaxEntries`). |
-| Publisher host down for a day | Clients show stale; the alerts above tell on-call who acts. |
-| Key rotated | Clients pinning both ids keep working; clients with only the old pin fail loudly with the pin message. |
+| State                                                                      | Required behaviour                                                                                                                                                                                  |
+| -------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Snapshot has 0 entries                                                     | Accepted. The result shows `generated_at` and the entry count; the status follows the normal rules and `NC-` codes still list what was not checked. An empty list never means no issues were found. |
+| Download fails or times out                                                | `partial` with `NC-COUNTERPARTY-SIGNALS` and a banner naming the failure. `check` exits 3; `snapshot fetch` exits 5 (S1 steps 4–6).                                                                 |
+| Bad signature, unknown or revoked `key_id`, wrong network, older `version` | Rejected with the matching reason and how to fix it; never used.                                                                                                                                    |
+| Stale (older than `maxAge`)                                                | The stale state; counterparty checks are not used.                                                                                                                                                  |
+| Oversized or malformed JSON                                                | Rejected before parsing past the size cap (Guard's cap matches `MaxEntries`).                                                                                                                       |
+| Publisher host down for a day                                              | Clients show stale; the alerts above tell on-call who acts.                                                                                                                                         |
+| Key rotated                                                                | Clients pinning both ids keep working; clients with only the old pin fail loudly with the pin message.                                                                                              |
 
 **Known limits, to repeat wherever clients explain coverage:** the snapshot
 covers only what Intel's detectors and analyst reviews have flagged so far.
 Coverage per network is on `docs/site/status.md`. Entries are hashes and name
 no entity.
+
+### Integrator verification checklist
+
+Before a key-id change reaches production, confirm the integrator can hold all
+of these states:
+
+- [ ] A release pins **both** the old and new public-key IDs for the overlap.
+- [ ] Revoking or removing the old ID takes effect only after the integrator ships
+      the corresponding release; Intel publishes no signed key revocation list.
+- [ ] The verifier checks `revokedKeyIds` before `pinnedKeys`, then signature,
+      network, persisted version and age, stopping at the first failure.
+- [ ] A lower persisted snapshot `version` produces `rollback` and leaves the
+      persisted minimum unchanged.
+- [ ] An accepted snapshot older than `maxAge` produces `stale`; counterparty
+      signals are not used.
+- [ ] A snapshot more than the configured future-skew window ahead of `asOf`
+      produces `from_future`.
+- [ ] Every rejected state produces `partial` with
+      `NC-COUNTERPARTY-SIGNALS`, never a clean result.
+
+The integrator-facing explanation and examples are in
+[`verifying-snapshots.md`](../site/verifying-snapshots.md).

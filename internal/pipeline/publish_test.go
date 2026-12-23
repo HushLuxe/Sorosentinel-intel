@@ -103,6 +103,42 @@ func TestPublishEmptySnapshot(t *testing.T) {
 	}
 }
 
+// TestPublishZeroEntryVersionsIncrease runs the worker's publish step
+// repeatedly against a store with nothing flagged (intel #232): every tick
+// writes a verifiable 0-entry file and the version keeps going up.
+func TestPublishZeroEntryVersionsIncrease(t *testing.T) {
+	signer, pub := testSigner(t)
+	dir := t.TempDir()
+	st := newMemStore()
+	p := &Publisher{Network: entity.Testnet, Dir: dir, RulesetVersion: verdict.V1.Version, Signer: signer, Store: st}
+	for want := uint64(1); want <= 3; want++ {
+		s, err := p.Publish(context.Background(), t0.Add(time.Duration(want)*time.Minute))
+		if err != nil {
+			t.Fatalf("publish %d: %v", want, err)
+		}
+		if s.Version != want || len(s.Entries) != 0 {
+			t.Fatalf("publish %d: version %d with %d entries", want, s.Version, len(s.Entries))
+		}
+		for _, name := range []string{VersionedName(entity.Testnet, want), LatestName(entity.Testnet)} {
+			got := readSnapshot(t, filepath.Join(dir, name))
+			if err := snapshot.Verify(got, pub); err != nil {
+				t.Fatalf("%s does not verify: %v", name, err)
+			}
+			if got.Version != want || len(got.Entries) != 0 {
+				t.Fatalf("%s: version %d with %d entries", name, got.Version, len(got.Entries))
+			}
+		}
+	}
+	if n := len(st.snapshots); n != 3 {
+		t.Fatalf("recorded %d snapshots, want 3", n)
+	}
+	for _, r := range st.snapshots {
+		if r.EntryCount != 0 {
+			t.Fatalf("version %d recorded %d entries", r.Version, r.EntryCount)
+		}
+	}
+}
+
 func TestPublishRecordFailureKeepsLatest(t *testing.T) {
 	st := newMemStore()
 	signer, _ := testSigner(t)

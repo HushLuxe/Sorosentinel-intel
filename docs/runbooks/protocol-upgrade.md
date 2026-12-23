@@ -83,6 +83,26 @@ go build ./... && make verify
 Expect failures at this point if the new XDR adds variants; that is the signal
 doing its job, not a problem to suppress.
 
+### Rehearse the script first
+
+`scripts/upgrade-p30.sh` runs §3 and §6's mechanical steps (the `go get`, `go mod tidy`,
+the `MaxProtocol` edit and `make verify`). Rehearse it with `--dry-run` before the
+real run:
+
+```sh
+scripts/upgrade-p30.sh --dry-run
+```
+
+It prints the cooldown state and each command it would run, executes none of them,
+changes no file, and exits 0. Unlike a real run it does not stop when the cooldown has
+not elapsed: it reports the time remaining and says that a real run would exit 1 there,
+so the rehearsal works before 2026-11-03T21:30Z as well. An unknown argument exits 2.
+
+A dry run proves the plan, not the result: it does not check that v0.8.0 resolves, that
+`make verify` passes or that the `sed` pattern still matches. §2 and §5 still apply.
+The script's `sed -i ''` form is the BSD/macOS one; GNU `sed` reads the empty string as a
+file name, so on Linux make that edit by hand.
+
 ## 4. Review every exhaustive switch
 
 `xdrcompat` is the only place Intel touches XDR. Walk each of these and decide

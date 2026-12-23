@@ -123,12 +123,49 @@ func (s *Server) batchGet(w http.ResponseWriter, r *http.Request) {
 		}
 		keys[i] = k
 	}
-	out, err := s.signals(r, keys)
+	// Deduplicate the normalized keys before the store call: a hostile batch
+	// can repeat one entity (or one G... account under many muxed M... forms)
+	// up to MaxBatch times, so the store must be asked for each distinct key
+	// once. The response still has one entry per requested entity, in request
+	// order (OpenAPI "One EntitySignal per requested entity").
+	unique, backref := dedupeKeys(keys)
+	results, err := s.cfg.Store.LookupEntities(r.Context(), unique)
+	if err != nil {
+		s.storeFailed(w, r, err)
+		return
+	}
+	if len(results) != len(unique) {
+		s.storeFailed(w, r, errors.New("api: store returned the wrong number of results"))
+		return
+	}
+	expanded := make([]store.LookupResult, len(keys))
+	for i := range keys {
+		expanded[i] = results[backref[i]]
+	}
+	out, err := s.buildSignals(keys, expanded)
 	if err != nil {
 		s.storeFailed(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, batchResponse{Results: out})
+}
+
+// dedupeKeys collapses normalized keys to their first occurrence and returns a
+// back-reference mapping each original index to the index of its unique key.
+func dedupeKeys(keys []store.LookupKey) ([]store.LookupKey, []int) {
+	seen := make(map[store.LookupKey]int, len(keys))
+	unique := make([]store.LookupKey, 0, len(keys))
+	backref := make([]int, len(keys))
+	for i, k := range keys {
+		if j, ok := seen[k]; ok {
+			backref[i] = j
+			continue
+		}
+		seen[k] = len(unique)
+		backref[i] = len(unique)
+		unique = append(unique, k)
+	}
+	return unique, backref
 }
 
 // lookupKey canonicalizes request input. A muxed M… account is reduced to
@@ -182,12 +219,19 @@ func (s *Server) signals(r *http.Request, keys []store.LookupKey) ([]EntitySigna
 	if len(results) != len(keys) {
 		return nil, errors.New("api: store returned the wrong number of results")
 	}
+	return s.buildSignals(keys, results)
+}
+
+// buildSignals maps stored results onto keys in order and renders each one.
+func (s *Server) buildSignals(keys []store.LookupKey, results []store.LookupResult) ([]EntitySignal, error) {
 	now := s.cfg.Now()
 	out := make([]EntitySignal, len(keys))
 	for i, k := range keys {
-		if out[i], err = s.signal(k, results[i], now); err != nil {
+		sig, err := s.signal(k, results[i], now)
+		if err != nil {
 			return nil, err
 		}
+		out[i] = sig
 	}
 	return out, nil
 }

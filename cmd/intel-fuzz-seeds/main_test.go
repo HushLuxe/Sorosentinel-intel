@@ -3,9 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -327,5 +330,98 @@ func TestPageLimitSplit(t *testing.T) {
 	}
 	if want := []uint32{1, 3, 5}; !slices.Equal(src.asked, want) {
 		t.Errorf("page starts = %v, want %v (last page must be clamped, not over-requested)", src.asked, want)
+	}
+}
+
+// corpus reads a seed directory as file name -> hex sha256 of its bytes, and
+// fails on anything run should not leave behind (temp files, subdirectories).
+func corpus(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]string{}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".wasm") {
+			t.Errorf("unexpected entry %q in %s", e.Name(), dir)
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(b)
+		out[e.Name()] = hex.EncodeToString(sum[:])
+	}
+	return out
+}
+
+// TestFuzzSeedsDeterministic runs the generator twice over the same ledgers
+// into separate directories: the file names and their SHA-256 hashes must be
+// identical, each name must be the hash of its own bytes, and a different page
+// size must not change the corpus. A clean run returns no error and writes at
+// least one module, which is the path where main exits 0.
+func TestFuzzSeedsDeterministic(t *testing.T) {
+	modules := [][]byte{
+		[]byte("\x00asm\x01\x00\x00\x00alpha"),
+		[]byte("\x00asm\x01\x00\x00\x00bravo"),
+		[]byte("\x00asm\x01\x00\x00\x00charlie"),
+		bytes.Repeat([]byte{0x5a}, 4096),
+	}
+	ledgers := map[uint32]ingest.RawLedger{
+		100: withModule(100, modules[0]),
+		101: withoutModule(101),
+		102: withModule(102, modules[1]),
+		103: withModule(103, modules[0]), // redeploy: one file, not two
+		104: withModule(104, modules[2]),
+		105: withoutModule(105),
+		106: withModule(106, modules[3]),
+	}
+	generate := func(page uint32) (map[string]string, stats) {
+		t.Helper()
+		dir := t.TempDir()
+		src := &fakeSource{passphrase: ingest.TestnetPassphrase, oldest: 100, latest: 106, ledgers: ledgers}
+		o := &options{url: "https://x", out: dir, span: 7, page: page, maxModules: defaultMaxModules,
+			maxModuleBytes: defaultModuleBytes, maxTotalBytes: defaultTotalBytes}
+		s, err := run(context.Background(), src, o, quietLog())
+		if err != nil {
+			t.Fatalf("clean run returned %v; main would exit 1", err)
+		}
+		if s.Written == 0 {
+			t.Fatal("clean run wrote nothing; main would exit 1")
+		}
+		return corpus(t, dir), s
+	}
+
+	first, s1 := generate(3)
+	second, s2 := generate(3)
+	if !maps.Equal(first, second) {
+		t.Errorf("two runs over the same ledgers differ:\nfirst  %v\nsecond %v", first, second)
+	}
+	if s1 != s2 {
+		t.Errorf("stats differ between identical runs: %+v vs %+v", s1, s2)
+	}
+	if len(first) != len(modules) || s1.Written != len(modules) || s1.Duplicates != 1 {
+		t.Errorf("got %d files (%+v), want %d with one duplicate", len(first), s1, len(modules))
+	}
+	for name, sum := range first {
+		if name != sum+".wasm" {
+			t.Errorf("file %s holds bytes hashing to %s; names must be the content hash", name, sum)
+		}
+	}
+	for _, m := range modules {
+		sum := sha256.Sum256(m)
+		if _, ok := first[hex.EncodeToString(sum[:])+".wasm"]; !ok {
+			t.Errorf("module %q missing from the corpus", m[:min(len(m), 16)])
+		}
+	}
+
+	// Paging is a transport detail; it must not change what is written.
+	for _, page := range []uint32{1, 2, 7, 200} {
+		got, _ := generate(page)
+		if !maps.Equal(first, got) {
+			t.Errorf("page %d changed the corpus:\nwant %v\ngot  %v", page, first, got)
+		}
 	}
 }

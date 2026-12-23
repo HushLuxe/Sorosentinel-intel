@@ -334,3 +334,103 @@ func Chain(from, to uint32, ops map[uint32][]xdr.LedgerEntryChanges) []Ledger {
 	}
 	return out
 }
+
+// Operation builders. Each returns one xdr.Operation with no source account
+// override, so it is attributed to the transaction source, and fills every
+// field the wire format requires. They exist so a test can build any of the
+// operation types Intel's callers meet without hand-assembling an
+// xdr.OperationBody.
+
+func muxed(n byte) xdr.MuxedAccount {
+	id := accountID(n)
+	return id.ToMuxedAccount()
+}
+
+// credit is the AlphaNum4 or AlphaNum12 asset code issued by synthetic account issuer.
+func credit(code string, issuer byte) xdr.Asset {
+	return xdr.MustNewCreditAsset(code, Address(issuer))
+}
+
+func native() xdr.Asset { return xdr.MustNewNativeAsset() }
+
+func op(body xdr.OperationBody) xdr.Operation { return xdr.Operation{Body: body} }
+
+// Payment pays stroops of the native asset to synthetic account dest.
+func Payment(dest byte, stroops int64) xdr.Operation {
+	return op(xdr.OperationBody{Type: xdr.OperationTypePayment, PaymentOp: &xdr.PaymentOp{
+		Destination: muxed(dest), Asset: native(), Amount: xdr.Int64(stroops),
+	}})
+}
+
+// PathPaymentStrictReceive sends native stroops, at most sendMax, so that dest
+// receives exactly destAmount of code issued by issuer, through one hop.
+func PathPaymentStrictReceive(dest byte, sendMax, destAmount int64, code string, issuer byte) xdr.Operation {
+	return op(xdr.OperationBody{Type: xdr.OperationTypePathPaymentStrictReceive, PathPaymentStrictReceiveOp: &xdr.PathPaymentStrictReceiveOp{
+		SendAsset: native(), SendMax: xdr.Int64(sendMax),
+		Destination: muxed(dest),
+		DestAsset:   credit(code, issuer), DestAmount: xdr.Int64(destAmount),
+		Path: []xdr.Asset{credit(code, issuer)},
+	}})
+}
+
+// PathPaymentStrictSend sends exactly sendAmount native stroops so that dest
+// receives at least destMin of code issued by issuer, through one hop.
+func PathPaymentStrictSend(dest byte, sendAmount, destMin int64, code string, issuer byte) xdr.Operation {
+	return op(xdr.OperationBody{Type: xdr.OperationTypePathPaymentStrictSend, PathPaymentStrictSendOp: &xdr.PathPaymentStrictSendOp{
+		SendAsset: native(), SendAmount: xdr.Int64(sendAmount),
+		Destination: muxed(dest),
+		DestAsset:   credit(code, issuer), DestMin: xdr.Int64(destMin),
+		Path: []xdr.Asset{credit(code, issuer)},
+	}})
+}
+
+// CreateAccount creates synthetic account dest with a starting balance in stroops.
+func CreateAccount(dest byte, startingBalance int64) xdr.Operation {
+	return op(xdr.OperationBody{Type: xdr.OperationTypeCreateAccount, CreateAccountOp: &xdr.CreateAccountOp{
+		Destination: accountID(dest), StartingBalance: xdr.Int64(startingBalance),
+	}})
+}
+
+// ChangeTrust sets the trustline limit, in stroops, for code issued by issuer.
+func ChangeTrust(code string, issuer byte, limit int64) xdr.Operation {
+	return op(xdr.OperationBody{Type: xdr.OperationTypeChangeTrust, ChangeTrustOp: &xdr.ChangeTrustOp{
+		Line: credit(code, issuer).ToChangeTrustAsset(), Limit: xdr.Int64(limit),
+	}})
+}
+
+// SetOptions sets the account's home domain and nothing else.
+func SetOptions(homeDomain string) xdr.Operation {
+	hd := xdr.String32(homeDomain)
+	return op(xdr.OperationBody{Type: xdr.OperationTypeSetOptions, SetOptionsOp: &xdr.SetOptionsOp{HomeDomain: &hd}})
+}
+
+// AccountMerge merges the source account into synthetic account dest.
+func AccountMerge(dest byte) xdr.Operation {
+	d := muxed(dest)
+	return op(xdr.OperationBody{Type: xdr.OperationTypeAccountMerge, Destination: &d})
+}
+
+// InvokeHostFunction calls function on synthetic contract contract with args.
+func InvokeHostFunction(contract byte, function string, args ...xdr.ScVal) xdr.Operation {
+	id := xdr.ContractId(key(contract))
+	return op(xdr.OperationBody{Type: xdr.OperationTypeInvokeHostFunction, InvokeHostFunctionOp: &xdr.InvokeHostFunctionOp{
+		HostFunction: xdr.HostFunction{
+			Type: xdr.HostFunctionTypeHostFunctionTypeInvokeContract,
+			InvokeContract: &xdr.InvokeContractArgs{
+				ContractAddress: xdr.ScAddress{Type: xdr.ScAddressTypeScAddressTypeContract, ContractId: &id},
+				FunctionName:    xdr.ScSymbol(function),
+				Args:            args,
+			},
+		},
+	}})
+}
+
+// OperationBase64 is the base64 XDR encoding of o, the form an RPC response
+// or a transaction envelope carries it in.
+func OperationBase64(o xdr.Operation) string {
+	s, err := xdr.MarshalBase64(o)
+	if err != nil {
+		panic(err)
+	}
+	return s
+}

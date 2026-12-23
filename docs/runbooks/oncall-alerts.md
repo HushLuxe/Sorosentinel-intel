@@ -17,17 +17,19 @@ build, not a silent hole in the fail-loud promise (AGENTS.md §3.2).
 
 Related: `protocol-upgrade.md` (what to do when the halt is XDR),
 `docs/ARCHITECTURE.md` §4 (the pipeline these alerts watch), ADR 0006 (GCP and
-log-based alert routing), intel #54.
+log-based alert routing),
+[`false-positive-dispute-revocation.md`](false-positive-dispute-revocation.md)
+(dispute acknowledgement and revocation), intel #54.
 
 ## 0. The log fields the rules read
 
 Intel logs JSON to stderr. Three fields are the monitoring contract:
 
-| Field | Where | Meaning |
-|---|---|---|
-| `alert` | always `true` on a line that needs an operator | the coarse "wake someone up" flag |
-| `alert_id` | one of the ids in the sections below | which rule this line belongs to |
-| `halt_kind` | on `worker stopped` and `ingest halted` | why ingestion stopped, named by `ingest.HaltKind` |
+| Field       | Where                                          | Meaning                                           |
+| ----------- | ---------------------------------------------- | ------------------------------------------------- |
+| `alert`     | always `true` on a line that needs an operator | the coarse "wake someone up" flag                 |
+| `alert_id`  | one of the ids in the sections below           | which rule this line belongs to                   |
+| `halt_kind` | on `worker stopped` and `ingest halted`        | why ingestion stopped, named by `ingest.HaltKind` |
 
 `halt_kind` values are `gap`, `inconsistent`, `wrong_network`, `writer_active`,
 `no_start`, `unknown_xdr`, `unsupported_protocol`, `invalid_data`,
@@ -48,17 +50,17 @@ That leaves one case the taxonomy cannot see statically: a line with `alert=true
 and no `alert_id`, or an id nobody listed. `UNCLASSIFIED_ALERT` is the net under
 that, and it is why the flag still means something on its own — see its section.
 
-Two rules read the opposite kind of line: a *success* line with no alert fields at
+Two rules read the opposite kind of line: a _success_ line with no alert fields at
 all. `SNAPSHOT_STALE` counts `msg="snapshot published"` and `INGEST_LAG` counts
 `msg="ledger processed"`, and each fires when its series goes quiet for longer
 than the window, which is how a stopped publisher is told apart from one that is
 publishing slowly. They are also the only rules that see a process that exited
-*cleanly* — a SIGTERM, or a deploy that did not come back — because that path
+_cleanly_ — a SIGTERM, or a deploy that did not come back — because that path
 logs an informational line and no alert.
 
 Log lines carry counts, ids and durations only — never raw XDR, account
 addresses, domains or key material (AGENTS.md §6). The API's per-request line
-carries the matched route *pattern* (`/v1/entities/{type}/{id}`), status, byte
+carries the matched route _pattern_ (`/v1/entities/{type}/{id}`), status, byte
 count and duration, not the path. `API_ERROR_RATE` is built on that line, which
 is why it can count 5xx responses without a request path reaching a metric
 label.
@@ -132,6 +134,7 @@ looks the same day. The `severity` label is on every policy.
 ---
 
 ## INGEST_HALT — Intel ingestion halted
+
 <a id="ingest-halt"></a>
 
 **Rule:** `intel_ingest_halt` counts `alert_id="INGEST_HALT"`, and the policy
@@ -163,6 +166,7 @@ states which XDR definitions this build was checked against; see
 `protocol-upgrade.md` §"Never work around a halt by raising MaxProtocol".
 
 ## LEDGER_GAP — Intel ingestion hit a ledger gap
+
 <a id="ledger-gap"></a>
 
 **Rule:** `intel_ledger_gap`, the halt line narrowed to `halt_kind="gap"`.
@@ -187,6 +191,7 @@ gap is based on incomplete evidence for the skipped range. The snapshot keeps it
 coverage claim for that window is what is in question.
 
 ## XDR_UNSUPPORTED — Intel cannot decode this ledger stream
+
 <a id="xdr-unsupported"></a>
 
 **Rule:** `intel_xdr_unsupported`, the halt line narrowed to
@@ -201,7 +206,7 @@ Intel's pin is `go-stellar-sdk` v0.7.3 (Protocol 28 XDR, `MaxProtocol` 29).
 **First move.** Read the protocol version from the line, then follow
 `protocol-upgrade.md`. If the date is the scheduled activation of a known
 protocol, a halt is the designed outcome and the fix is the dependency bump at
-its eligible date, not a workaround. If it is *not* an upgrade day, treat it as
+its eligible date, not a workaround. If it is _not_ an upgrade day, treat it as
 a source problem or a hostile input: the endpoint is serving something that
 claims to be a ledger and does not decode.
 
@@ -210,6 +215,7 @@ and not another is evidence about that endpoint, so record which RPC URL was
 configured before drawing conclusions.
 
 ## WRITER_LOCK_LOST — Intel lost its single-writer lock
+
 <a id="writer-lock-lost"></a>
 
 **Rule:** `intel_writer_lock_lost` counts `alert_id="WRITER_LOCK_LOST"`. Any
@@ -238,6 +244,7 @@ restarted, failed over, or killed a session. If the database itself is unhealthy
 the API is degraded too, and `API_ERROR_RATE` will likely have fired alongside.
 
 ## SNAPSHOT_SIGN_FAILED — Intel could not sign a snapshot
+
 <a id="snapshot-sign-failed"></a>
 
 **Rule:** `intel_snapshot_sign_failed` counts `alert_id="SNAPSHOT_SIGN_FAILED"`
@@ -261,6 +268,7 @@ served, Guard refuses past its max age and shows stale protection data. If
 storage one.
 
 ## SNAPSHOT_FILE_REJECTED — Intel refused to serve a snapshot
+
 <a id="snapshot-file-rejected"></a>
 
 **Rule:** `intel_snapshot_rejected` counts `alert_id="SNAPSHOT_FILE_REJECTED"`.
@@ -287,6 +295,7 @@ band. Either way the right action is to let the worker publish a fresh version,
 not to reconcile the old one by hand.
 
 ## API_PANIC — An Intel API handler panicked
+
 <a id="api-panic"></a>
 
 **Rule:** `intel_api_panic` counts `alert_id="API_PANIC"`. Any occurrence pages.
@@ -305,6 +314,7 @@ style problem: check what changed in the last published snapshot before
 suspecting the handler.
 
 ## API_STOPPED — The Intel API stopped
+
 <a id="api-stopped"></a>
 
 **Rule:** `intel_api_stopped` counts `alert_id="API_STOPPED"`. Any occurrence
@@ -324,6 +334,7 @@ in the same window, the platform is degraded at the source and this line is
 noise from the read side.
 
 ## SNAPSHOT_STALE — The published snapshot is going stale
+
 <a id="snapshot-stale"></a>
 
 **Rule:** absence rule on `intel_snapshot_published` (the worker's success line):
@@ -358,7 +369,39 @@ who raised the interval above 300 s has made this alert fire by configuration.
 Change the interval or the window, and say which in the ticket, so the next
 person does not hunt for a fault that was a setting.
 
+## SNAPSHOT_AGE_HALF_MAX_AGE — The newest snapshot is half way to the clients' max age
+<a id="snapshot-age-half-max-age"></a>
+
+**Rule:** absence rule on `intel_snapshot_age_half_max_age`, a second counter on
+the worker's `snapshot published` line. If no datapoint arrives within 1800 s,
+the policy fires. The window is half of `ClientMaxAge` in
+`internal/monitoring/alerts.go` (3600 s, mirroring Guard's
+`DEFAULT_MAX_AGE_SECONDS`, whose product value is still `TODO(verify)`).
+
+**What happened.** The newest published snapshot is at least half of the
+clients' max age old. `SNAPSHOT_STALE` should already have fired at 600 s. This
+is the line after which Guard clients reach their max-age refusal within the
+remaining 1800 s if nothing publishes (`BUILD_PLAN_SOLID.md` S1). Treat it as
+the deadline, not as a second copy of the first alert.
+
+**First move.** Work the `SNAPSHOT_STALE` section first if it is still open.
+The goal here is one good publish before the clients' max age runs out, so check
+the publish loop's failures for the whole window:
+
+```sh
+gcloud logging read 'jsonPayload.alert_id="SNAPSHOT_PUBLISH_FAILED" OR jsonPayload.alert_id="SNAPSHOT_SIGN_FAILED"' \
+  --project=PROJECT_ID --freshness=30m --order=desc --limit 20 \
+  --format='table(timestamp, jsonPayload.alert_id, jsonPayload.err)'
+```
+
+**If the max age changes.** Guard's default and this window move together.
+Change `ClientMaxAge`, run `make gen-alerts`, and commit the regenerated
+`deploy/monitoring/` files with the table; `make test` fails if they disagree.
+At the 900 s proposed in `BUILD_PLAN_SOLID.md` the window is 450 s, which is
+earlier than `SNAPSHOT_STALE`, so revisit that rule's 600 s in the same change.
+
 ## INGEST_LAG — Ingestion has made no progress
+
 <a id="ingest-lag"></a>
 
 **Rule:** absence rule on `intel_ledger_processed` (the pipeline's per-ledger
@@ -386,6 +429,7 @@ in `INGEST_HALT` is its loud cousin — after `MaxRetries` consecutive retryable
 errors the worker gives up and pages.
 
 ## UNCLASSIFIED_ALERT — An Intel alert has no rule
+
 <a id="unclassified-alert"></a>
 
 **Rule:** `intel_unclassified_alert` counts
@@ -417,10 +461,11 @@ those steps is missing, so the fix is forced to be complete.
 **Do not** delete the `alert` field from the log line to silence this. That turns
 a monitoring gap into a monitoring gap with no evidence, and the fault that
 prompted the line stays unwatched. If the site is genuinely a dev tool that
-should not alert, remove the field *and* say so in §0's list of monitored
+should not alert, remove the field _and_ say so in §0's list of monitored
 commands, in the same change.
 
 ## SNAPSHOT_PUBLISH_FAILED — An Intel snapshot publish failed
+
 <a id="snapshot-publish-failed"></a>
 
 **Rule:** `intel_snapshot_publish_failed` counts
@@ -450,6 +495,7 @@ file is overwritten by the next attempt with the same version number. Removing
 the `-latest` pointer is what breaks readers.
 
 ## API_ERROR_RATE — The Intel API is returning too many errors
+
 <a id="api-error-rate"></a>
 
 **Rule:** ratio policy: `intel_api_5xx` (request lines with

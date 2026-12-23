@@ -67,6 +67,88 @@ func runCLI(t *testing.T, args []string, mk depBuilder) (int, document, string) 
 }
 
 // okGetter serves a minimal conforming file.
+// runCLIStdin runs the CLI with an explicit stdin body, for the `-` input path.
+func runCLIStdin(t *testing.T, args []string, stdin string, mk depBuilder) (int, document, string) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	code := executeWithStdin(context.Background(), args, strings.NewReader(stdin), &stdout, &stderr, mk)
+	out := stdout.String()
+	var d document
+	if out != "" {
+		if err := json.Unmarshal([]byte(out), &d); err != nil {
+			t.Fatalf("stdout is not JSON: %v\n%s", err, out)
+		}
+	}
+	if strings.Contains(strings.ToLower(out), "safe") {
+		t.Fatalf("document contains a status this command must never print:\n%s", out)
+	}
+	return code, d, out
+}
+
+func TestTomlLintStdin(t *testing.T) {
+	c := &fakeChain{domains: map[string]string{issuer: "example.com"}}
+
+	t.Run("reads body and lints it", func(t *testing.T) {
+		code, d, out := runCLIStdin(t, []string{"-domain", "example.com", "-reference", writeRef(t, "example.com"), "-"}, goodTOML, stubDeps(okGetter(), c))
+		// Header checks cannot run on stdin, so a clean body is partial.
+		if code != exitPartial || d.Status != statusPartial {
+			t.Fatalf("exit = %d, status = %s, document = %s", code, d.Status, out)
+		}
+		if d.Fetch != nil {
+			t.Fatalf("fetch reported for stdin: %+v", d.Fetch)
+		}
+		if got := docCheck(t, d, checkSize); got.Result != resultOK || got.Facts["bytes"] == "" {
+			t.Fatalf("size = %+v", got)
+		}
+		if got := docCheck(t, d, checkParse); got.Result != resultOK {
+			t.Fatalf("parse = %+v", got)
+		}
+		if len(d.Currencies) != 1 {
+			t.Fatalf("currencies = %+v", d.Currencies)
+		}
+		if !hasGap(d, checkFetch, reasonStdinInput) || !hasGap(d, checkCORS, reasonStdinInput) {
+			t.Fatalf("gaps = %+v", d.Coverage.NotChecked)
+		}
+	})
+
+	t.Run("domain is optional", func(t *testing.T) {
+		code, d, out := runCLIStdin(t, []string{"-"}, goodTOML, stubDeps(okGetter(), nil))
+		if code != exitPartial || d.Domain != "" || d.URL != "" {
+			t.Fatalf("exit = %d, domain = %q, url = %q, document = %s", code, d.Domain, d.URL, out)
+		}
+		if got := docCheck(t, d, checkParse); got.Result != resultOK {
+			t.Fatalf("parse = %+v", got)
+		}
+		if !hasGap(d, checkLookalike, reasonNoDomain) {
+			t.Fatalf("gaps = %+v", d.Coverage.NotChecked)
+		}
+	})
+
+	t.Run("oversized stdin fails cleanly", func(t *testing.T) {
+		code, d, out := runCLIStdin(t, []string{"-"}, strings.Repeat("a", fetcher.MaxBodyBytes+1), stubDeps(okGetter(), nil))
+		if code != exitUnanalyzable || d.Status != statusUnanalyzable {
+			t.Fatalf("exit = %d, status = %s, document = %s", code, d.Status, out)
+		}
+		got := docCheck(t, d, checkSize)
+		if got.Result != resultUnanalyz || got.Facts["reason"] != reasonTooLarge {
+			t.Fatalf("size = %+v", got)
+		}
+		if len(d.Checks) > 1 {
+			t.Fatalf("oversized body was parsed: %+v", d.Checks)
+		}
+	})
+
+	t.Run("parse failure is unanalyzable", func(t *testing.T) {
+		code, d, _ := runCLIStdin(t, []string{"-"}, "not a stellar.toml", stubDeps(okGetter(), nil))
+		if code != exitUnanalyzable || d.Status != statusUnanalyzable {
+			t.Fatalf("exit = %d, status = %s", code, d.Status)
+		}
+		if got := docCheck(t, d, checkParse); got.Facts["reason"] != "syntax" {
+			t.Fatalf("parse = %+v", got)
+		}
+	})
+}
+
 func okGetter() stubGetter {
 	return stubGetter{res: fetcher.Result{
 		FinalURL: "https://example.com/.well-known/stellar.toml",
@@ -286,4 +368,64 @@ func writeRef(t *testing.T, lines ...string) string {
 		t.Fatal(err)
 	}
 	return p
+}
+
+// TestTomlLintJSONOutput pins the CI contract from #243: --json emits
+// deterministic JSON with top-level status, findings[] and not_checked[],
+// never the forbidden word, and a non-zero exit code when errors are found.
+func TestTomlLintJSONOutput(t *testing.T) {
+	g := okGetter()
+	g.res.Header.Set("Access-Control-Allow-Origin", "https://example.com")
+	args := []string{"-domain", "example.com", "--json", "-as-of", "2026-12-03T12:00:00Z",
+		"-reference", writeRef(t, "example.com")}
+
+	code, d, out := runCLI(t, args, stubDeps(g, nil))
+	if code == 0 {
+		t.Fatalf("exit = 0 with findings present, document = %s", out)
+	}
+	if d.Status != statusFindings {
+		t.Fatalf("status = %s, document = %s", d.Status, out)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(out), &raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"status", "findings", "not_checked"} {
+		if _, ok := raw[key]; !ok {
+			t.Fatalf("top-level %q missing: %s", key, out)
+		}
+	}
+	if len(d.Findings) == 0 {
+		t.Fatalf("findings empty with a CORS finding present: %s", out)
+	}
+	for _, f := range d.Findings {
+		if f.Result != resultFinding {
+			t.Fatalf("findings contains a non-finding: %+v", f)
+		}
+	}
+	if d.NotChecked == nil {
+		t.Fatalf("not_checked is null, want an array: %s", out)
+	}
+	if strings.Contains(strings.ToLower(out), "safe") {
+		t.Fatalf("document contains the forbidden word:\n%s", out)
+	}
+
+	// Deterministic: the same input and as_of give byte-identical output.
+	_, _, again := runCLI(t, args, stubDeps(g, nil))
+	if again != out {
+		t.Fatalf("output not deterministic:\n%s\nvs\n%s", out, again)
+	}
+
+	// Clean run: findings is an empty array, never null, and exit is zero
+	// only when nothing was left unchecked.
+	c := &fakeChain{domains: map[string]string{issuer: "example.com"}}
+	code, d, out = runCLI(t, []string{"-domain", "example.com", "--json",
+		"-as-of", "2026-12-03T12:00:00Z", "-reference", writeRef(t, "example.com")},
+		stubDeps(okGetter(), c))
+	if code != exitNoIssues || d.Status != statusNoIssues {
+		t.Fatalf("clean run exit = %d, status = %s, document = %s", code, d.Status, out)
+	}
+	if !strings.Contains(out, `"findings":[]`) || !strings.Contains(out, `"not_checked":[]`) {
+		t.Fatalf("clean run findings/not_checked must be empty arrays: %s", out)
+	}
 }

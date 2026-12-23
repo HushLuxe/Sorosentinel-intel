@@ -79,16 +79,21 @@ snapshot is rejected as `bad_signature`, not as stale.
    the RFC 3339 UTC-with-seconds pattern, `ruleset_version` matching
    `NNNN.NN.NN`, `key_id` matching `[a-z0-9-]{1,64}`, every entry 32 lowercase
    hex chars, sorted, unique, at most the entry cap. → `malformed`
-2. **Find the pinned key** for `key_id` among the public keys the integrator
-   shipped in the build (32 raw bytes each). → `unknown_key`
-3. **Decode and verify** the base64 signature and run Ed25519 verify over the
-   rebuilt payload. Any throw from the crypto library is a failure, not a
-   pass. → `bad_signature`
-4. **Match the network** the transaction is for. A testnet snapshot never
-   protects a mainnet signing. → `network_mismatch`
-5. **Check the age** against a caller-supplied `asOf`. Guard never reads the
-   clock itself. Older than `maxAgeSeconds` (default 3600) → `stale`; more than
-   300 seconds from the future → `from_future`.
+2. **Check revocation.** If `key_id` is in the integrator's build-time
+   `revokedKeyIds`, reject before key lookup. → `revoked_key`
+3. **Find the pinned key.** Look up `key_id` among the public keys the
+   integrator shipped in `pinnedKeys` (32 raw bytes each). → `unknown_key`
+4. **Decode and verify.** Decode the base64 signature and run Ed25519 verification
+   over the rebuilt payload. Any throw from the crypto library is a failure, not
+   a pass. → `bad_signature`
+5. **Match the network.** A testnet snapshot never protects a mainnet signing.
+   → `network_mismatch`
+6. **Check persisted version.** If the integrator stores a minimum or last
+   accepted version, reject a lower snapshot `version` without updating that
+   persisted value. → `rollback`
+7. **Check the age.** Compare `generated_at` with the caller-supplied `asOf`.
+   Older than `maxAgeSeconds` (default 3600) → `stale`; more than 300 seconds
+   from the future → `from_future`.
 
 ## What a rejection does
 
@@ -141,3 +146,57 @@ publishing stops, rotation with a two-pin overlap, and revocation — is in
 [`docs/runbooks/snapshot-publishing.md`](https://github.com/SoroSentinel/sorosentinel-intel/blob/main/docs/runbooks/snapshot-publishing.md).
 It waits on three deployment decisions (key location, worker host, public URL)
 and is written so those decisions slot into it.
+
+## Integrator rotation and verification flow
+
+A snapshot contains exactly one `key_id`, and the integrator decides which key
+IDs it trusts. Ship pins as a build-time map from `key_id` to 32 raw public-key
+bytes, not as a single key. Keep that map and the optional minimum accepted
+snapshot version under release control.
+
+### Rotate with a dual-pin overlap
+
+1. Obtain the new public key and assign it a new ID, for example
+   `snapshot-2027-01`. Verify the published public key independently of the
+   private-key holder.
+2. Ship an integrator release that contains both `snapshot-2026-12` and
+   `snapshot-2027-01` in `pinnedKeys`. Do not publish a snapshot under the new
+   ID until this release is available.
+3. The publisher restarts with the new key ID. New snapshots carry
+   `snapshot-2027-01`, while their version continues to increase from the
+   database and does not restart at 1.
+4. Before checking a snapshot, look up `key_id` in the shipped pin set. A key
+   outside the set is `unknown_key`; a key listed in the integrator's
+   `revokedKeyIds` is `revoked_key`.
+5. Verify the Ed25519 signature, network, minimum persisted version, and age in
+   order. Never accept a snapshot before those checks pass.
+6. After the support window, ship a later release that removes the old pin or
+   adds the old ID to `revokedKeyIds`. Only the latter applies to a client until
+   that client installs the release.
+
+Clients that shipped both pins keep accepting snapshots signed during the
+overlap. Clients that still pin only the old ID reject the new `key_id` as
+`unknown_key` and do not use that snapshot.
+
+### Persisted version and age checks
+
+An integrator may persist the latest verified `version` for each network. When
+it does, compare the new snapshot with that minimum before using it:
+
+- A lower `version` is a `rollback` and must be rejected. Do not hand-edit or
+  lower the persisted version to repair a failed check.
+- The latest persisted version may stay unchanged after a rejection.
+- A snapshot older than the configured `maxAgeSeconds` is `stale`. Counterparty
+  checks are not used after rejection. The current default is 3600 seconds;
+  the value is a product setting and is marked `TODO: confirm the product value`
+  in the implementation.
+- A snapshot more than 300 seconds ahead of the caller-supplied `asOf` is
+  `from_future`. The future-skew value is also marked `TODO: confirm` and should
+  not be silently widened.
+- If publication stops, keep the last verified snapshot only until `maxAgeSeconds`
+  has elapsed. Then report the stale state; an empty or missing snapshot does not
+  mean that no findings exist.
+
+Any rejection returns `partial` with `NC-COUNTERPARTY-SIGNALS` for that analysis.
+A stale, rolled-back, unknown-key, revoked-key, malformed, network-mismatched,
+forged, or future snapshot is never partly trusted.

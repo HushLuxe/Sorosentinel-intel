@@ -131,11 +131,14 @@ For asset issuers. `toml-lint` fetches `https://<domain>/.well-known/stellar.tom
 
 ```bash
 go run ./cmd/toml-lint -domain example.org -network public -rpc https://<rpc-host>
+cat stellar.toml | go run ./cmd/toml-lint -
 ```
+
+The positional argument `-` reads the `stellar.toml` body from stdin instead of fetching it, with the same 100 KB cap. Response-header checks are reported as not performed; `-domain` is optional in this mode.
 
 | Flag | Meaning |
 |---|---|
-| `-domain` | The issuer domain to lint |
+| `-domain` | The issuer domain to lint (required unless reading from stdin with `-`) |
 | `-network` | `public` (default) or `testnet` |
 | `-rpc` | Stellar RPC endpoint (https only) for the `home_domain` cross-check; without it, that check is reported as not performed |
 | `-reference` | A file of reference domains, one per line, for the look-alike check; without it, that check is not performed |

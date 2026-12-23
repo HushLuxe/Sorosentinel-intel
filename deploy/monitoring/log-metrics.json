@@ -56,6 +56,14 @@
     "unit": "1"
   },
   {
+    "name": "intel_snapshot_age_half_max_age",
+    "filter": "jsonPayload.msg=\"snapshot published\"",
+    "description": "intel_snapshot_age_half_max_age: No snapshot has been published for half of the Guard clients' max age, so clients go stale if nothing publishes in the other half. Severity page. Runbook: docs/runbooks/oncall-alerts.md#snapshot-age-half-max-age",
+    "metricKind": "DELTA",
+    "valueType": "INT64",
+    "unit": "1"
+  },
+  {
     "name": "intel_snapshot_publish_failed",
     "filter": "jsonPayload.alert_id=\"SNAPSHOT_PUBLISH_FAILED\"",
     "description": "intel_snapshot_publish_failed: One publish attempt failed and the loop retries at the next tick. One is noise; a run of them is the stale-snapshot alert. Severity ticket. Runbook: docs/runbooks/oncall-alerts.md#snapshot-publish-failed",

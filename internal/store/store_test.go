@@ -7,8 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -22,6 +24,7 @@ import (
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/signal"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/snapshot"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/verdict"
+	"github.com/SoroSentinel/Sorosentinel-intel/migrations"
 )
 
 // Integration tests need a disposable Postgres 16 server, e.g.
@@ -144,6 +147,39 @@ func TestMigrateRefusesEditedOrUnknownMigration(t *testing.T) {
 	pool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&applied) //nolint:errcheck
 	if applied != 1 {
 		t.Fatalf("failed migration must roll back; %d recorded", applied)
+	}
+}
+
+func TestMigrationChecksumTamperDetection(t *testing.T) {
+	pool := freshDB(t)
+	ctx := context.Background()
+
+	applied, err := Migrate(ctx, pool)
+	if err != nil {
+		t.Fatalf("initial migrate: %v", err)
+	}
+	if len(applied) == 0 {
+		t.Fatal("initial migrate applied no migrations")
+	}
+
+	// Re-running unmodified migrations is a clean idempotent no-op.
+	ran, err := Migrate(ctx, pool)
+	if err != nil || len(ran) != 0 {
+		t.Fatalf("idempotent re-run: ran=%v err=%v", ran, err)
+	}
+
+	// Tampering with the recorded checksum of an already-applied migration must fail startup loudly.
+	target := applied[0]
+	if _, err := pool.Exec(ctx, `UPDATE schema_migrations SET sha256 = $1 WHERE version = $2`,
+		strings.Repeat("0", 64), target); err != nil {
+		t.Fatalf("tamper checksum: %v", err)
+	}
+	_, err = Migrate(ctx, pool)
+	if err == nil {
+		t.Fatalf("migrate accepted tampered checksum for %s", target)
+	}
+	if !strings.Contains(err.Error(), target) || !strings.Contains(err.Error(), "forward-only") {
+		t.Fatalf("unexpected error for tampered checksum: %v", err)
 	}
 }
 
@@ -410,6 +446,71 @@ func testSigner(t *testing.T) snapshot.Signer {
 		t.Fatal(err)
 	}
 	return s
+}
+
+// TestMigrationsSequentialAndNonEmpty checks that embedded SQL migration filenames
+// follow the NNNN_name.sql pattern in strictly increasing order, and that every
+// SQL file is non-empty. This ensures automated rollouts are not broken by missing
+// or out-of-order migration filenames.
+func TestMigrationsSequentialAndNonEmpty(t *testing.T) {
+	t.Helper()
+	names, err := fs.Glob(migrations.FS, "*.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(names) == 0 {
+		t.Fatal("no migration files found in embed.FS")
+	}
+
+	// Check filenames follow NNNN_name.sql pattern and are in strictly increasing order
+	var lastNum int = -1
+	for i, name := range names {
+		// Must end with .sql
+		if len(name) < 4 || name[len(name)-4:] != ".sql" {
+			t.Fatalf("migration filename %q does not end with .sql", name)
+		}
+
+		// Must have underscore after exactly 4 digits: NNNN_name.sql
+		underscoreIdx := strings.Index(name, "_")
+		if underscoreIdx != 4 {
+			t.Fatalf("migration filename %q does not follow NNNN_name.sql pattern (underscore at index %d, expected 4)", name, underscoreIdx)
+		}
+
+		// The prefix before underscore must be 4 digits
+		prefix := name[:4]
+		for _, c := range prefix {
+			if c < '0' || c > '9' {
+				t.Fatalf("migration filename %q has non-numeric prefix %s", name, prefix)
+			}
+		}
+
+		num, err := strconv.Atoi(prefix)
+		if err != nil {
+			t.Fatalf("migration filename %q has invalid numeric prefix %s: %v", name, prefix, err)
+		}
+
+		if num <= lastNum {
+			prev := "unknown"
+			if i > 0 {
+				prev = names[i-1]
+			}
+			t.Fatalf("migration filenames not in strictly increasing order: %q (%d) comes after or equal to %q (%d)",
+				name, num, prev, lastNum)
+		}
+		lastNum = num
+	}
+
+	// Check every SQL file is non-empty
+	for _, name := range names {
+		data, err := migrations.FS.ReadFile(name)
+		if err != nil {
+			t.Fatalf("failed to read migration %s: %v", name, err)
+		}
+		if len(data) == 0 {
+			t.Fatalf("migration file %s is empty", name)
+		}
+	}
 }
 
 func TestPublicStatementImmutableExceptSupersede(t *testing.T) {

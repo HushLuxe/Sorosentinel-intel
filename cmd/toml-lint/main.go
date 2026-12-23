@@ -99,6 +99,7 @@ type options struct {
 	asOf      time.Time
 	reference string
 	compact   bool
+	stdin     bool
 }
 
 func main() {
@@ -110,6 +111,12 @@ func main() {
 // execute parses flags, runs the lint, writes the document and returns the
 // exit code. All output goes through stdout/stderr so tests need no terminal.
 func execute(ctx context.Context, args []string, stdout, stderr io.Writer, mk depBuilder) int {
+	return executeWithStdin(ctx, args, os.Stdin, stdout, stderr, mk)
+}
+
+// executeWithStdin is execute with an explicit stdin, so tests can supply the
+// body for `toml-lint -` without touching the process stdin.
+func executeWithStdin(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, mk depBuilder) int {
 	o, err := parseFlags(args, stderr)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -119,15 +126,28 @@ func execute(ctx context.Context, args []string, stdout, stderr io.Writer, mk de
 	}
 
 	// Refuse a seed before anything else: the domain is echoed in the document
-	// and must never carry one through.
-	if containsSecretSeed(o.domain) {
-		return writeError(stdout, exitUsage, "secret_key_in_input")
+	// and must never carry one through. The domain is optional with stdin.
+	if o.domain != "" {
+		if containsSecretSeed(o.domain) {
+			return writeError(stdout, exitUsage, "secret_key_in_input")
+		}
+		domain, err := entity.NormalizeKey(entity.Domain, o.domain)
+		if err != nil {
+			return writeError(stdout, exitUsage, "invalid_domain")
+		}
+		o.domain = domain
 	}
-	domain, err := entity.NormalizeKey(entity.Domain, o.domain)
-	if err != nil {
-		return writeError(stdout, exitUsage, "invalid_domain")
+
+	var body []byte
+	if o.stdin {
+		var rerr error
+		// Same cap as a fetched body; one extra byte detects an oversized
+		// input without reading it all into memory.
+		body, rerr = io.ReadAll(io.LimitReader(stdin, fetcher.MaxBodyBytes+1))
+		if rerr != nil {
+			return writeError(stdout, exitUsage, "unreadable_stdin")
+		}
 	}
-	o.domain = domain
 
 	var reference []string
 	if o.reference != "" {
@@ -171,7 +191,12 @@ func execute(ctx context.Context, args []string, stdout, stderr io.Writer, mk de
 	}
 	actx, cancel := context.WithTimeout(ctx, o.timeout)
 	defer cancel()
-	doc := analyze(actx, in, d.fetch, d.chain)
+	var doc document
+	if o.stdin {
+		doc = analyzeStdin(actx, in, body, d.chain)
+	} else {
+		doc = analyze(actx, in, d.fetch, d.chain)
+	}
 	if err := write(stdout, doc, o.compact); err != nil {
 		return exitUsage
 	}
@@ -204,7 +229,7 @@ func parseFlags(args []string, stderr io.Writer) (*options, error) {
 	o := &options{network: entity.Public, timeout: fetcher.Timeout}
 	fs := flag.NewFlagSet("toml-lint", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.StringVar(&o.domain, "domain", "", "issuer domain to lint (the file is read at https://<domain>/.well-known/stellar.toml)")
+	fs.StringVar(&o.domain, "domain", "", "issuer domain to lint (the file is read at https://<domain>/.well-known/stellar.toml; optional with -)")
 	fs.StringVar((*string)(&o.network), "network", string(entity.Public), "network the issuer publishes for: public or testnet")
 	fs.StringVar(&o.rpcURL, "rpc", "", "Stellar RPC endpoint (https only) for the issuer home_domain cross-check; empty skips it")
 	fs.DurationVar(&o.timeout, "timeout", fetcher.Timeout, "cap on the whole run, including fetch and RPC calls")
@@ -213,13 +238,18 @@ func parseFlags(args []string, stderr io.Writer) (*options, error) {
 	asOf := fs.String("as-of", "", "RFC3339 instant recorded as as_of (default: now, read once)")
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "usage: toml-lint -domain DOMAIN [-network public|testnet] [-rpc URL] [-reference FILE] [-timeout D] [-as-of RFC3339] [-json]")
+		fmt.Fprintln(fs.Output(), "       toml-lint [-domain DOMAIN] [flags] -    read stellar.toml from stdin")
 		fmt.Fprintln(fs.Output(), "Lints https://DOMAIN/.well-known/stellar.toml against SEP-1. Output is a JSON document; see AGENTS.md §5 for why there is no prose.")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
-	if fs.NArg() > 0 {
+	switch {
+	case fs.NArg() == 0:
+	case fs.NArg() == 1 && fs.Arg(0) == "-":
+		o.stdin = true
+	default:
 		return nil, errors.New("unexpected positional arguments")
 	}
 	switch o.network {
@@ -228,7 +258,7 @@ func parseFlags(args []string, stderr io.Writer) (*options, error) {
 		return nil, errors.New("network must be public or testnet")
 	}
 	switch {
-	case o.domain == "":
+	case o.domain == "" && !o.stdin:
 		return nil, errors.New("-domain is required")
 	case o.timeout < minTimeout || o.timeout > maxTimeout:
 		return nil, fmt.Errorf("-timeout must be within %s..%s", minTimeout, maxTimeout)
@@ -305,6 +335,7 @@ func write(w io.Writer, d document, compact bool) error {
 // details are never sentences (AGENTS.md §5) and never echo untrusted input.
 func writeError(w io.Writer, exit int, code string) int {
 	d := document{Schema: schemaID, Status: statusUnanalyzable, Checks: []check{}, Currencies: []currencyReport{},
+		Findings: []check{}, NotChecked: []gap{},
 		Error: &errorReport{Code: code}}
 	if err := write(w, d, true); err != nil {
 		return exitUsage

@@ -108,6 +108,10 @@ func New(cfg Config) (*Server, error) {
 	}
 	// Methods are checked in the handlers so 404 and 405 are JSON too.
 	s.mux.HandleFunc("/v1/entities/{type}/{id}", s.only(http.MethodGet, s.getEntity))
+	// An empty trailing id segment ("/v1/entities/account/") is a malformed id,
+	// not a missing route: route it to the same handler so it returns 400
+	// (invalid_key) rather than 404.
+	s.mux.HandleFunc("/v1/entities/{type}/{$}", s.only(http.MethodGet, s.getEntity))
 	s.mux.HandleFunc("/v1/entities:batchGet", s.only(http.MethodPost, s.batchGet))
 	s.mux.HandleFunc("/v1/allowances/{account}", s.only(http.MethodGet, s.getAllowances))
 	s.mux.HandleFunc("/v1/snapshots/latest", s.only(http.MethodGet, s.getLatestSnapshot))

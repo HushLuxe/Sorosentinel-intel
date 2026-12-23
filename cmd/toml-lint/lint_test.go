@@ -545,6 +545,76 @@ issuer = "` + issuer + `"
 	}
 }
 
+func TestTomlLintCurrencyDiagnostics(t *testing.T) {
+	badIssuer := issuer[:55] + "A"
+	if badIssuer == issuer {
+		badIssuer = issuer[:55] + "B"
+	}
+	body := `NETWORK_PASSPHRASE = "Public Global Stellar Network ; September 2015"
+[[CURRENCIES]]
+code = "USDC"
+issuer = "` + badIssuer + `"
+[[CURRENCIES]]
+issuer = "` + issuer + `"
+[[CURRENCIES]]
+code = "ABCDEFGHIJKLM"
+issuer = "` + otherIssuer + `"
+[[CURRENCIES]]
+code = "DUP"
+issuer = "` + issuer + `"
+[[CURRENCIES]]
+code = "DUP"
+issuer = "` + issuer + `"
+`
+	f := newFetcher(t, tomlHandler(body), loopbackOnly)
+	c := &fakeChain{domains: map[string]string{issuer: "example.com", otherIssuer: "example.com"}}
+	d := analyze(context.Background(), baseInput("example.com", "example.com"), f, c)
+	if len(d.Currencies) != 5 {
+		t.Fatalf("currencies = %d, want 5", len(d.Currencies))
+	}
+
+	// Bad issuer checksum: a clear issuer finding with a reason code.
+	bad := checkOf(t, d.Currencies[0].Checks, checkCurrencyIssuer)
+	if bad.Result != resultFinding || bad.Facts["reason"] != "not_a_G_strkey" {
+		t.Fatalf("bad issuer = %+v", bad)
+	}
+	if got := checkOf(t, d.Currencies[0].Checks, checkCurrencyCode); got.Result != resultOK {
+		t.Fatalf("valid code = %+v", got)
+	}
+
+	// Missing code.
+	missing := checkOf(t, d.Currencies[1].Checks, checkCurrencyCode)
+	if missing.Result != resultFinding || missing.Facts["reason"] != "absent" {
+		t.Fatalf("missing code = %+v", missing)
+	}
+
+	// Code longer than 12 characters.
+	long := checkOf(t, d.Currencies[2].Checks, checkCurrencyCode)
+	if long.Result != resultFinding || long.Facts["reason"] != "not_1_to_12_alphanumeric" {
+		t.Fatalf("long code = %+v", long)
+	}
+
+	// Duplicate (code, issuer) entry.
+	if got := checkOf(t, d.Currencies[3].Checks, checkCurrencyDup); got.Result != resultOK {
+		t.Fatalf("first duplicate entry = %+v", got)
+	}
+	dup := checkOf(t, d.Currencies[4].Checks, checkCurrencyDup)
+	if dup.Result != resultFinding || dup.Facts["first_index"] != "3" {
+		t.Fatalf("duplicate entry = %+v", dup)
+	}
+
+	for _, cur := range d.Currencies {
+		for _, ch := range cur.Checks {
+			if ch.Result == resultFinding && (ch.ID == "" || ch.Facts["reason"] == "") {
+				t.Fatalf("finding lacks a diagnostic code or reason: %+v", ch)
+			}
+		}
+	}
+	if d.Status != statusFindings || exitCode(d) != exitFindings {
+		t.Fatalf("status = %s, exit = %d", d.Status, exitCode(d))
+	}
+}
+
 // --- test doubles -------------------------------------------------------
 
 func loopbackOnly(a netip.Addr) bool { return a.IsLoopback() }

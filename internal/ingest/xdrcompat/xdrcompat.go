@@ -279,44 +279,61 @@ func (x *extractor) ledger(meta xdr.LedgerCloseMeta) error {
 // apply order, and the transaction metas that carry contract events.
 type ledgerParts struct {
 	changes []xdr.LedgerEntryChanges
-	txMetas []xdr.TransactionMeta
+	txMetas []xdr.TransactionMeta // successful transactions only
 }
 
 func splitMeta(meta xdr.LedgerCloseMeta) (ledgerParts, error) {
 	var p ledgerParts
 	var upgrades []xdr.UpgradeEntryMeta
+	var applied []xdr.LedgerEntryChanges
+	// add records one transaction. Fee processing is charged whether or not
+	// the transaction succeeded, so it is always walked. The apply metadata of
+	// a transaction that did not succeed describes operations the ledger rolled
+	// back: projecting it would report a home domain, trustline, contract write
+	// or allowance that does not exist. It is still decoded, so a version this
+	// package cannot read halts instead of being skipped with the failure.
+	add := func(result xdr.TransactionResult, apply xdr.TransactionMeta, fee ...xdr.LedgerEntryChanges) error {
+		p.changes = append(p.changes, fee...)
+		l, err := txChanges(apply)
+		if err != nil {
+			return err
+		}
+		if !result.Successful() {
+			return nil
+		}
+		p.txMetas = append(p.txMetas, apply)
+		applied = append(applied, l...)
+		return nil
+	}
 	switch meta.V {
 	case 0:
 		v := meta.MustV0()
 		for _, t := range v.TxProcessing {
-			p.changes = append(p.changes, t.FeeProcessing)
-			p.txMetas = append(p.txMetas, t.TxApplyProcessing)
+			if err := add(t.Result.Result, t.TxApplyProcessing, t.FeeProcessing); err != nil {
+				return p, err
+			}
 		}
 		upgrades = v.UpgradesProcessing
 	case 1:
 		v := meta.MustV1()
 		for _, t := range v.TxProcessing {
-			p.changes = append(p.changes, t.FeeProcessing)
-			p.txMetas = append(p.txMetas, t.TxApplyProcessing)
+			if err := add(t.Result.Result, t.TxApplyProcessing, t.FeeProcessing); err != nil {
+				return p, err
+			}
 		}
 		upgrades = v.UpgradesProcessing
 	case 2:
 		v := meta.MustV2()
 		for _, t := range v.TxProcessing {
-			p.changes = append(p.changes, t.FeeProcessing, t.PostTxApplyFeeProcessing)
-			p.txMetas = append(p.txMetas, t.TxApplyProcessing)
+			if err := add(t.Result.Result, t.TxApplyProcessing, t.FeeProcessing, t.PostTxApplyFeeProcessing); err != nil {
+				return p, err
+			}
 		}
 		upgrades = v.UpgradesProcessing
 	default:
 		return p, fmt.Errorf("%w: LedgerCloseMeta v%d", ErrUnknownXDR, meta.V)
 	}
-	for _, tm := range p.txMetas {
-		l, err := txChanges(tm)
-		if err != nil {
-			return p, err
-		}
-		p.changes = append(p.changes, l...)
-	}
+	p.changes = append(p.changes, applied...)
 	for _, u := range upgrades {
 		p.changes = append(p.changes, u.Changes)
 	}
