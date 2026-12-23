@@ -148,6 +148,19 @@ The positional argument `-` reads the `stellar.toml` body from stdin instead of 
 
 The output is structured JSON only: check ids and facts. No wording template exists yet for these observations, so the command prints no sentences. Exit codes follow the CLI's: 0 no issues, 1 findings, 2 usage or input, 3 partial (a check was not performed), 4 unanalyzable, 5 configuration.
 
+## API response caching
+
+JSON responses use `application/json; charset=utf-8` and
+`X-Content-Type-Options: nosniff`. Entity, allowance and error responses use
+`Cache-Control: no-store`. Published snapshots retain their existing cache
+lifetimes: 60 seconds for `latest`, and one year with `immutable` for a version.
+
+Both snapshot routes return an `ETag` derived from the checked snapshot bytes.
+Send it in `If-None-Match` on later GET requests; a matching validator returns
+`304 Not Modified` with an empty body and the same ETag and cache policy.
+Missing or rejected snapshot files still return an error before conditional
+request handling.
+
 ## Contract WASM for Scan's fuzzer
 
 Scan can't fetch anything: it has neither an HTTP client nor the Stellar XDR

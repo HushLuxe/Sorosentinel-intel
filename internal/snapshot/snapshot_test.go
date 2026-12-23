@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -252,6 +253,72 @@ func TestBuildRejectsBadInput(t *testing.T) {
 	}
 }
 
+const benchmarkSnapshotEntries = 100_000
+
+func benchmarkSnapshotInput() Input {
+	entities := make([]Entity, benchmarkSnapshotEntries)
+	for i := range entities {
+		entities[i] = Entity{Type: entity.Domain, Key: fmt.Sprintf("bench-%d.example.com", i)}
+	}
+	return Input{
+		Network:        entity.Public,
+		Version:        1,
+		GeneratedAt:    time.Date(2026, 10, 27, 0, 0, 0, 0, time.UTC),
+		RulesetVersion: "2026.10.1",
+		Entities:       entities,
+	}
+}
+
+func benchmarkSnapshotKey(b *testing.B) (ed25519.PrivateKey, ed25519.PublicKey) {
+	b.Helper()
+	seed := sha256.Sum256([]byte("sorosentinel-snapshot-benchmark"))
+	key := ed25519.NewKeyFromSeed(seed[:])
+	return key, key.Public().(ed25519.PublicKey)
+}
+
+func BenchmarkSnapshotBuild100k(b *testing.B) {
+	in := benchmarkSnapshotInput()
+	key, _ := benchmarkSnapshotKey(b)
+	signer, err := NewEd25519Signer("bench-key", key)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		s, err := Build(in, signer)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(s.Entries) != benchmarkSnapshotEntries {
+			b.Fatalf("built %d entries, want %d", len(s.Entries), benchmarkSnapshotEntries)
+		}
+	}
+}
+
+func BenchmarkSnapshotVerify100k(b *testing.B) {
+	in := benchmarkSnapshotInput()
+	key, pub := benchmarkSnapshotKey(b)
+	signer, err := NewEd25519Signer("bench-key", key)
+	if err != nil {
+		b.Fatal(err)
+	}
+	s, err := Build(in, signer)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if len(s.Entries) != benchmarkSnapshotEntries {
+		b.Fatalf("built %d entries, want %d", len(s.Entries), benchmarkSnapshotEntries)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := Verify(s, pub); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // TestSnapshotMaxEntryCap pins the entry cap (issue #224): a snapshot
 // claiming more than MaxEntries entries is refused before any entry is
 // examined, on both the build and verify paths, so a hostile snapshot
@@ -313,7 +380,7 @@ func TestSnapshotMaxEntryCap(t *testing.T) {
 	const perEntry = len(`"00000000000000000000000000000000",`)
 	if bound := (MaxEntries+1)*perEntry + 1024; len(raw) > bound {
 		t.Errorf("snapshot JSON is %d bytes, over the %d implied by the entry cap", len(raw), bound)
-  }
+	}
 }
 
 // TestWorkerZeroEntrySnapshot covers a fresh deployment with nothing flagged

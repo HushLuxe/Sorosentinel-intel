@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/entity"
@@ -69,6 +70,10 @@ type Config struct {
 	// X-Forwarded-For is believed when identifying the client. Empty means the
 	// connecting address is the client.
 	TrustedProxies []netip.Prefix
+	// AllowedOrigins are exact browser origins allowed to call the API. Empty
+	// disables CORS headers. Wildcards are rejected so credentials are never
+	// exposed to every origin.
+	AllowedOrigins []string
 }
 
 type Server struct {
@@ -93,6 +98,11 @@ func New(cfg Config) (*Server, error) {
 	}
 	if cfg.MaxSnapshotBytes <= 0 {
 		cfg.MaxSnapshotBytes = DefaultMaxSnapshotBytes
+	}
+	for _, origin := range cfg.AllowedOrigins {
+		if origin == "" || strings.Contains(origin, "*") {
+			return nil, errors.New("api: CORS origins must be exact, not wildcards")
+		}
 	}
 	s := &Server{cfg: cfg, mux: http.NewServeMux()}
 	if cfg.RateLimit >= 0 {
@@ -125,7 +135,43 @@ func New(cfg Config) (*Server, error) {
 // Handler returns the API with its middleware. withRequestID is outermost so
 // every response, a recovered panic's included, carries the same ID as its log line.
 func (s *Server) Handler() http.Handler {
-	return withRequestID(s.recoverer(s.logRequests(securityHeaders(s.withRateLimit(s.withTimeout(s.mux))))))
+	return withRequestID(s.recoverer(s.logRequests(securityHeaders(s.cors(s.withRateLimit(s.withTimeout(s.mux)))))))
+}
+
+// cors adds headers only for origins in the configured allowlist. Preflight
+// requests answer 204 before method routing; every other request continues to
+// the handlers. The allowlist never contains "*", so credentials are never
+// paired with a wildcard origin.
+func (s *Server) cors(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin == "" || !s.originAllowed(origin) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		h := w.Header()
+		h.Add("Vary", "Origin")
+		h.Set("Access-Control-Allow-Origin", origin)
+		h.Set("Access-Control-Allow-Credentials", "true")
+		if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
+			h.Set("Access-Control-Allow-Methods", "GET, POST")
+			h.Set("Access-Control-Allow-Headers", "Content-Type")
+			h.Add("Vary", "Access-Control-Request-Method")
+			h.Add("Vary", "Access-Control-Request-Headers")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) originAllowed(origin string) bool {
+	for _, allowed := range s.cfg.AllowedOrigins {
+		if origin == allowed {
+			return true
+		}
+	}
+	return false
 }
 
 // HTTPServer returns a server with timeouts suitable for hostile clients.
@@ -224,7 +270,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 		status, body = http.StatusInternalServerError, []byte(`{"error":{"code":"`+codeInternal+
 			`","message":"`+errorCatalog[codeInternal]+`","request_id":"`+w.Header().Get(requestIDHeader)+`"}}`)
 	}
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	w.Write(append(body, '\n')) //nolint:errcheck // the client may have gone
 }

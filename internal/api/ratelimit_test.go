@@ -1,6 +1,9 @@
 package api
 
 import (
+	"fmt"
+	"github.com/SoroSentinel/Sorosentinel-intel/internal/entity"
+	"github.com/SoroSentinel/Sorosentinel-intel/internal/wording"
 	"net/http/httptest"
 	"net/netip"
 	"testing"
@@ -93,5 +96,78 @@ func TestLimiterChargesBatchesMore(t *testing.T) {
 	}
 	if !rl.allowN("y", 100) {
 		t.Fatal("a cost above the burst is capped at the burst, not impossible")
+	}
+}
+
+func TestRateLimiterSpoofingAndMemoryBounds(t *testing.T) {
+	now := testNow
+	f := writeSnapshots(t, entity.Public, 1)
+	reg, err := wording.LoadEmbedded()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rnd, err := wording.NewRenderer(reg, testRenderConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(Config{Store: f.st, Renderer: rnd, SnapshotDir: f.dir, Now: func() time.Time { return now }, RateLimit: 2, BurstLimit: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := s.Handler()
+	request := func(i int) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", entityPath("account", gKey(1), "public"), nil)
+		req.RemoteAddr = fmt.Sprintf("198.51.100.7:%d", 4000+i)
+		req.Header.Set("X-Forwarded-For", fmt.Sprintf("203.0.113.%d", i+1))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	for i := range 3 {
+		if rec := request(i); rec.Code != 200 {
+			t.Fatalf("burst %d: %d", i, rec.Code)
+		}
+	}
+	for i := 3; i < 8; i++ {
+		rec := request(i)
+		if rec.Code != 429 || rec.Header().Get("Retry-After") != "1" {
+			t.Fatalf("spoofed request %d: %d %v", i, rec.Code, rec.Header())
+		}
+	}
+	if len(s.limiter.clients) != 1 {
+		t.Fatalf("spoofed headers created %d buckets", len(s.limiter.clients))
+	}
+	now = now.Add(499 * time.Millisecond)
+	if rec := request(8); rec.Code != 429 {
+		t.Fatalf("refilled early: %d", rec.Code)
+	}
+	now = now.Add(time.Millisecond)
+	if rec := request(9); rec.Code != 200 {
+		t.Fatalf("one token did not refill: %d", rec.Code)
+	}
+	if rec := request(10); rec.Code != 429 {
+		t.Fatalf("refilled more than one token: %d", rec.Code)
+	}
+	rl := newIPRateLimiter(2, 3, func() time.Time { return now })
+	rl.maxClients = 3
+	for _, k := range []string{"a", "b", "c"} {
+		if !rl.allow(k) {
+			t.Fatal("bucket refused before cap")
+		}
+	}
+	for i := range 1000 {
+		if rl.allow(fmt.Sprint("new-", i)) {
+			t.Fatal("cap exceeded")
+		}
+		if len(rl.clients) > 3 {
+			t.Fatal("unbounded bucket growth")
+		}
+	}
+	now = now.Add(idleBucketTTL + time.Nanosecond)
+	if !rl.allow("replacement") || len(rl.clients) != 1 {
+		t.Fatalf("idle cleanup: %d buckets", len(rl.clients))
+	}
+	if _, ok := rl.clients["a"]; ok {
+		t.Fatal("stale bucket survived cleanup")
 	}
 }

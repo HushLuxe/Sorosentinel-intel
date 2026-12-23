@@ -10,12 +10,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -574,7 +576,7 @@ func TestRoutingErrorsAreJSONWithSecurityHeaders(t *testing.T) {
 			t.Errorf("%s %s: %d", c.method, c.path, rec.Code)
 		}
 		for k, v := range map[string]string{
-			"Content-Type":           "application/json",
+			"Content-Type":           "application/json; charset=utf-8",
 			"X-Content-Type-Options": "nosniff",
 			"Cache-Control":          "no-store",
 			"X-Frame-Options":        "DENY",
@@ -744,7 +746,7 @@ func TestSnapshotLatestAndVersionAreServedVerbatim(t *testing.T) {
 			if !bytes.Equal(rec.Body.Bytes(), f.raw[c.want]) {
 				t.Errorf("%s: body is not the published file", c.path)
 			}
-			if rec.Header().Get("Cache-Control") != c.cache || rec.Header().Get("Content-Type") != "application/json" {
+			if rec.Header().Get("Cache-Control") != c.cache || rec.Header().Get("Content-Type") != "application/json; charset=utf-8" {
 				t.Errorf("%s: headers %v", c.path, rec.Header())
 			}
 		}
@@ -829,6 +831,163 @@ func TestSnapshotFileMustMatchItsRecord(t *testing.T) {
 	}
 }
 
+func TestAPICORSPolicy(t *testing.T) {
+	reg, _ := wording.LoadEmbedded()
+	rnd, _ := wording.NewRenderer(reg, testRenderConfig)
+	allowed := "https://playground.example"
+	s, err := New(Config{Store: &fakeStore{}, Renderer: rnd, SnapshotDir: t.TempDir(),
+		AllowedOrigins: []string{allowed}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := s.Handler()
+	target := "/v1/entities/account/" + gKey(5) + "?network=public"
+
+	preflight := func(origin string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodOptions, target, nil)
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Access-Control-Request-Method", http.MethodGet)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	rec := preflight(allowed)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("allowed preflight status %d, want 204", rec.Code)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != allowed {
+		t.Errorf("preflight Allow-Origin = %q, want %q", got, allowed)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Credentials"); got != "true" {
+		t.Errorf("preflight Allow-Credentials = %q, want true", got)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Methods"); got != "GET, POST" {
+		t.Errorf("preflight Allow-Methods = %q", got)
+	}
+	for _, v := range rec.Header().Values("Vary") {
+		if v == "*" {
+			t.Error("Vary must name the request headers, not *")
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodGet, target, nil)
+	req.Header.Set("Origin", allowed)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET status %d: %s", rec.Code, rec.Body)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != allowed {
+		t.Errorf("GET Allow-Origin = %q, want %q", got, allowed)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Credentials"); got != "true" {
+		t.Errorf("GET Allow-Credentials = %q, want true", got)
+	}
+	for _, origin := range []string{"https://evil.example", "*", "null"} {
+		for _, r := range []*httptest.ResponseRecorder{preflight(origin)} {
+			if got := r.Header().Get("Access-Control-Allow-Origin"); got != "" {
+				t.Errorf("origin %q: Allow-Origin = %q, want none", origin, got)
+			}
+			if got := r.Header().Get("Access-Control-Allow-Credentials"); got != "" {
+				t.Errorf("origin %q: Allow-Credentials = %q, want none", origin, got)
+			}
+		}
+		getReq := httptest.NewRequest(http.MethodGet, target, nil)
+		getReq.Header.Set("Origin", origin)
+		getRec := httptest.NewRecorder()
+		h.ServeHTTP(getRec, getReq)
+		if got := getRec.Header().Get("Access-Control-Allow-Origin"); got != "" || got == "*" {
+			t.Errorf("origin %q: Allow-Origin = %q, want none", origin, got)
+		}
+		if got := getRec.Header().Get("Access-Control-Allow-Credentials"); got != "" {
+			t.Errorf("origin %q: Allow-Credentials = %q, want none", origin, got)
+		}
+	}
+	if _, err := New(Config{Store: &fakeStore{}, Renderer: rnd, SnapshotDir: t.TempDir(),
+		AllowedOrigins: []string{"*"}}); err == nil {
+		t.Error("wildcard CORS origin must be rejected")
+	}
+}
+
+type slowStore struct {
+	*fakeStore
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *slowStore) Allowances(ctx context.Context, n entity.Network, owner string) (store.AllowancePage, error) {
+	s.once.Do(func() { close(s.entered) })
+	select {
+	case <-s.release:
+	case <-ctx.Done():
+		return store.AllowancePage{}, ctx.Err()
+	}
+	return s.fakeStore.Allowances(ctx, n, owner)
+}
+
+func TestAPIGracefulShutdown(t *testing.T) {
+	reg, _ := wording.LoadEmbedded()
+	rnd, _ := wording.NewRenderer(reg, testRenderConfig)
+	st := &slowStore{fakeStore: &fakeStore{}, entered: make(chan struct{}), release: make(chan struct{})}
+	s, err := New(Config{Store: st, Renderer: rnd, SnapshotDir: t.TempDir(), RequestTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := HTTPServer("127.0.0.1:0", s.Handler(), slogTo(io.Discard))
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- hs.Serve(ln) }()
+	base := "http://" + ln.Addr().String()
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+
+	type response struct {
+		code int
+		err  error
+	}
+	slowDone := make(chan response, 1)
+	go func() {
+		resp, err := client.Get(base + allowancesPath(gKey(9), ""))
+		if err != nil {
+			slowDone <- response{err: err}
+			return
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		slowDone <- response{code: resp.StatusCode}
+	}()
+	select {
+	case <-st.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("slow request never reached the handler")
+	}
+
+	shutdownDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		shutdownDone <- hs.Shutdown(ctx)
+	}()
+	time.Sleep(50 * time.Millisecond) // let Shutdown close the listener while the request is active
+	close(st.release)
+	got := <-slowDone
+	if got.err != nil || got.code != http.StatusOK {
+		t.Fatalf("in-flight request after shutdown = code %d err %v, want 200", got.code, got.err)
+	}
+	if err := <-shutdownDone; err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if err := <-serveErr; !errors.Is(err, http.ErrServerClosed) {
+		t.Fatalf("Serve returned %v, want http.ErrServerClosed", err)
+	}
+	if _, err := client.Get(base + allowancesPath(gKey(9), "")); err == nil {
+		t.Fatal("request after shutdown must fail cleanly")
+	}
+}
+
 func TestHTTPServerHasTimeouts(t *testing.T) {
 	hs := HTTPServer(":0", http.NotFoundHandler(), slogTo(io.Discard))
 	if hs.ReadHeaderTimeout <= 0 || hs.ReadTimeout <= 0 || hs.WriteTimeout <= 0 || hs.IdleTimeout <= 0 || hs.MaxHeaderBytes <= 0 {
@@ -888,6 +1047,122 @@ func TestRateLimiting(t *testing.T) {
 	}
 }
 
+func TestAPISecurityHeaders(t *testing.T) {
+	routes := []struct {
+		name, method, path string
+		body               []byte
+		cache              string
+	}{
+		{"entity", "GET", entityPath("account", gKey(1), "public"), nil, "no-store"},
+		{"batch", "POST", "/v1/entities:batchGet", batchBody(t, Entity{Network: "public", Type: "account", Key: gKey(1)}), "no-store"},
+		{"allowances", "GET", allowancesPath(gKey(1), ""), nil, "no-store"},
+		{"latest", "GET", "/v1/snapshots/latest?network=public", nil, "public, max-age=60"},
+		{"version", "GET", "/v1/snapshots/1?network=public", nil, "public, max-age=31536000, immutable"},
+	}
+	check := func(t *testing.T, rec *httptest.ResponseRecorder, status int, cache string) {
+		t.Helper()
+		if rec.Code != status {
+			t.Fatalf("status=%d body=%s; want %d", rec.Code, rec.Body, status)
+		}
+		for k, v := range map[string]string{"X-Content-Type-Options": "nosniff", "Content-Type": "application/json; charset=utf-8", "Cache-Control": cache} {
+			if got := rec.Header().Get(k); got != v {
+				t.Errorf("%s=%q; want %q", k, got, v)
+			}
+		}
+	}
+	for _, route := range routes {
+		for _, status := range []int{200, 400, 500, 429} {
+			t.Run(fmt.Sprintf("%s/%d", route.name, status), func(t *testing.T) {
+				f := writeSnapshots(t, entity.Public, 1)
+				h := newServer(t, f.st, f.dir, nil)
+				target, body := route.path, route.body
+				cache := route.cache
+				switch status {
+				case 400:
+					cache = "no-store"
+					if route.method == "POST" {
+						body = []byte(`{`)
+					} else if strings.Contains(target, "?") {
+						target += "&network=futurenet"
+					} else {
+						target += "?network=futurenet"
+					}
+				case 500:
+					f.st.err = errors.New("store unavailable")
+					cache = "no-store"
+				case 429:
+					cache = "no-store"
+					for range DefaultBurstLimit {
+						do(t, h, "GET", "/missing", "", nil)
+					}
+				}
+				check(t, do(t, h, route.method, target, "application/json", body), status, cache)
+			})
+		}
+	}
+	t.Run("not found", func(t *testing.T) {
+		check(t, do(t, newServer(t, &fakeStore{}, "", nil), "GET", "/missing", "", nil), 404, "no-store")
+	})
+	t.Run("panic", func(t *testing.T) {
+		check(t, do(t, newServer(t, panicStore{&fakeStore{}}, "", nil), "GET", entityPath("account", gKey(1), "public"), "", nil), 500, "no-store")
+	})
+}
+
+func TestSnapshotETagAndNotModified(t *testing.T) {
+	f := writeSnapshots(t, entity.Public, 1, 2)
+	h := newServer(t, f.st, f.dir, nil)
+	path := "/v1/snapshots/latest?network=public"
+	get := func(tags ...string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", path, nil)
+		for _, tag := range tags {
+			req.Header.Add("If-None-Match", tag)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	first := get()
+	tag := first.Header().Get("ETag")
+	if first.Code != 200 || len(tag) < 3 || !strings.HasPrefix(tag, `"`) || !strings.HasSuffix(tag, `"`) {
+		t.Fatalf("initial response: %d ETag=%q", first.Code, tag)
+	}
+	if !bytes.Equal(first.Body.Bytes(), f.raw[2]) {
+		t.Fatal("snapshot bytes changed")
+	}
+	if got := get().Header().Get("ETag"); got != tag {
+		t.Fatalf("unstable ETag %q != %q", got, tag)
+	}
+	for name, tags := range map[string][]string{"exact": {tag}, "weak": {"W/" + tag}, "list": {`"other", ` + tag}, "multiple lines": {`"other"`, tag}, "wildcard": {"*"}} {
+		t.Run(name, func(t *testing.T) {
+			rec := get(tags...)
+			if rec.Code != 304 || rec.Body.Len() != 0 || rec.Header().Get("ETag") != tag || rec.Header().Get("Cache-Control") != "public, max-age=60" {
+				t.Fatalf("conditional response: %d %v %s", rec.Code, rec.Header(), rec.Body)
+			}
+		})
+	}
+	for _, value := range []string{`"other"`, strings.Trim(tag, `"`)} {
+		if rec := get(value); rec.Code != 200 || !bytes.Equal(rec.Body.Bytes(), f.raw[2]) {
+			t.Fatalf("non-match %q: %d", value, rec.Code)
+		}
+	}
+	f.st.snapshots["public|0"] = f.st.snapshots["public|1"]
+	if rec := get(tag); rec.Code != 200 || rec.Header().Get("ETag") == tag || !bytes.Equal(rec.Body.Bytes(), f.raw[1]) {
+		t.Fatalf("new version did not invalidate ETag: %d %v", rec.Code, rec.Header())
+	}
+	for name, remove := range map[string]func(){"missing row": func() { delete(f.st.snapshots, "public|0") }, "missing file": func() {
+		f.st.snapshots["public|0"] = f.st.snapshots["public|1"]
+		f.st.snapshots["public|0"] = store.SnapshotRecord{Network: entity.Public, Version: 99, ObjectKey: pipeline.VersionedName(entity.Public, 99)}
+	}} {
+		t.Run(name, func(t *testing.T) {
+			remove()
+			rec := get("*")
+			if (rec.Code != 404 && rec.Code != 503) || rec.Header().Get("ETag") != "" || errorCode(t, rec) == "" {
+				t.Fatalf("missing snapshot: %d %s", rec.Code, rec.Body)
+			}
+		})
+	}
+}
+
 // Every route answers a method it does not serve with 405, an Allow header
 // naming the one method it does serve, and the JSON error body; the store is
 // never consulted (#214).
@@ -916,7 +1191,7 @@ func TestAPIMethodNotAllowed(t *testing.T) {
 			if got := rec.Header().Get("Allow"); got != r.allow {
 				t.Errorf("%s %s: Allow = %q, want %q", method, r.path, got, r.allow)
 			}
-			if got := rec.Header().Get("Content-Type"); got != "application/json" {
+			if got := rec.Header().Get("Content-Type"); got != "application/json; charset=utf-8" {
 				t.Errorf("%s %s: Content-Type = %q", method, r.path, got)
 			}
 			if code := errorCode(t, rec); code != codeMethodNotAllowed {
@@ -1002,7 +1277,7 @@ func TestAPIErrorEnvelopeConsistency(t *testing.T) {
 			if rec.Code != tc.status {
 				t.Fatalf("status = %d, want %d; body %s", rec.Code, tc.status, rec.Body)
 			}
-			if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+			if ct := rec.Header().Get("Content-Type"); ct != "application/json; charset=utf-8" {
 				t.Errorf("Content-Type = %q", ct)
 			}
 			raw := rec.Body.Bytes()
